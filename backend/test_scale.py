@@ -33,21 +33,10 @@ async def create_test_user(user_num: int, num_accounts: int, num_positions: int)
         target_retirement_income=50000 + user_num * 10000
     )
     
-    # Ensure instruments exist
-    instruments = ["SPY", "BND", "VTI", "VXUS", "QQQ", "IWM", "EFA", "AGG", "VNQ", "GLD"]
-    for i, symbol in enumerate(instruments):
-        existing = db.instruments.find_by_symbol(symbol)
-        if not existing:
-            db.instruments.create({
-                "symbol": symbol,
-                "name": f"Test ETF {symbol}",
-                "instrument_type": "etf",
-                "current_price": 100.0 + i * 50,
-                "allocation_asset_class": {"equity": 100.0} if i % 2 == 0 else {"fixed_income": 100.0},
-                "allocation_regions": {"north_america": 100.0},
-                "allocation_sectors": {"other": 100.0}
-            }, returning='symbol')
-    
+    # Seeded symbols (database/seed_data.py): the catalogue and its prices are
+    # shared with real users, so a test never adds rows to it
+    instruments = ["NIFTYBEES", "JUNIORBEES", "BANKBEES", "ITBEES", "GOLDBEES", "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK"]
+
     account_ids = []
     total_positions = 0
     

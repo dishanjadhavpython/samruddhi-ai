@@ -8,7 +8,8 @@ import json
 import logging
 import re
 import time
-from typing import Optional, List, Dict, Any
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import uuid
@@ -22,10 +23,11 @@ from mangum import Mangum
 from dotenv import load_dotenv
 from fastapi_clerk_auth import ClerkConfig, ClerkHTTPBearer, HTTPAuthorizationCredentials
 
+import lookup
 from src import Database
-from src import deployment as explorer
-from src import ledger, market_live, performance
-from src.market_session import IST, session_state
+from src import catalogue, ledger, market_live, performance
+from src.catalogue import SYMBOL_PATTERN
+from src.market_session import IST
 from src.projection import ASSUMPTIONS as PROJECTION_ASSUMPTIONS
 from src.returns import TXN_TYPES, Series, Txn
 from src.schemas import (
@@ -108,6 +110,10 @@ db = Database()
 sqs_client = boto3.client('sqs', region_name=os.getenv('DEFAULT_AWS_REGION', 'us-east-1'))
 SQS_QUEUE_URL = os.getenv('SQS_QUEUE_URL', '')
 
+# The pricer prices anything newly added straight away, instead of at its next scheduled run
+lambda_client = boto3.client('lambda', region_name=os.getenv('DEFAULT_AWS_REGION', 'us-east-1'))
+PRICER_FUNCTION = os.getenv('PRICER_FUNCTION', f"{os.getenv('NAME_PREFIX', 'samruddhi')}-pricer")
+
 # Clerk authentication setup (exactly like saas reference)
 clerk_config = ClerkConfig(jwks_url=os.getenv("CLERK_JWKS_URL"))
 clerk_guard = ClerkHTTPBearer(clerk_config)
@@ -154,7 +160,7 @@ class PositionUpdate(BaseModel):
 
 # Bump with the disclosure copy (frontend/components/Disclosure.tsx and
 # AI_DISCLOSURE_VERSION in frontend/lib/ai.ts); users accept again before their next analysis
-AI_DISCLOSURE_VERSION = "2026-09-28"
+AI_DISCLOSURE_VERSION = "2026-12-15"
 AI_FEEDBACK_PER_DAY = 20
 
 class AiFeedbackIn(BaseModel):
@@ -190,32 +196,139 @@ def _owned_account(account_id: str, clerk_user_id: str) -> Dict:
     return account
 
 
-def _ensure_instrument(symbol: str) -> None:
-    """Create a basic catalogue row for a symbol the app hasn't seen; the Tagger classifies it later."""
-    if db.instruments.find_by_symbol(symbol):
-        return
-    from src.schemas import InstrumentCreate
+PICK_FIRST = "{symbol} isn't in the app yet. Search for it and pick it from the results first."
 
-    logger.info(f"Creating new instrument: {symbol}")
-    instrument_type = "stock" if len(symbol) <= 5 and symbol.isalpha() else "etf"
-    db.instruments.create_instrument(InstrumentCreate(
-        symbol=symbol,
-        name=f"{symbol} - User Added",
-        instrument_type=instrument_type,
-        allocation_regions={"india": 100.0},
-        allocation_sectors={"other": 100.0},
-        allocation_asset_class={"equity": 100.0} if instrument_type == "stock" else {"fixed_income": 100.0},
-    ))
+
+def _visible_instrument(symbol: str, clerk_user_id: str) -> Dict:
+    """The catalogue row behind a symbol. Someone else's own asset looks exactly like an unknown symbol."""
+    symbol = symbol.strip().upper()
+    row = db.instruments.find_visible(symbol, clerk_user_id) if SYMBOL_PATTERN.match(symbol) else None
+    if not row:
+        # An own asset's symbol is only a code, so the message leaves it out
+        shown = "That" if catalogue.is_own_symbol(symbol) else symbol[:20] or "That"
+        raise HTTPException(status_code=400, detail=PICK_FIRST.format(symbol=shown))
+    return row
+
+
+def _request_prices(symbols: List[str]) -> None:
+    """Ask the pricer to price these now. If that fails, its next scheduled run still will."""
+    if not symbols:
+        return
+    try:
+        lambda_client.invoke(
+            FunctionName=PRICER_FUNCTION, InvocationType="Event",
+            Payload=json.dumps({"mode": "symbols", "symbols": symbols[:50]}).encode(),
+        )
+    except Exception as e:
+        logger.error(f"Couldn't start the pricer for {symbols}: {e}")
+
+
+def _needs_price(row: Dict) -> bool:
+    """A shared listing with no price yet, or an old one because nobody held it."""
+    return not row.get("owner_clerk_user_id") and row.get("price_status") in (None, "missing", "stale")
+
+
+def _add_by_ref(ref: str, clerk_user_id: str) -> Dict:
+    """The catalogue row for a search result, added if it's new.
+
+    The name, type and classification are looked up here; nothing the browser
+    says about the instrument is used except the ref.
+    """
+    if ref.startswith("own:"):
+        return _visible_instrument(ref[4:], clerk_user_id)
+    if not catalogue.REF_PATTERN.match(ref):
+        raise HTTPException(status_code=400, detail="That isn't something the search returned. Search again and pick a result.")
+    source, code = ref.split(":", 1)
+    if source == "amfi":
+        symbol = catalogue.symbol_for_scheme(code)
+        existing = db.instruments.find_visible(symbol, clerk_user_id)
+        if existing:
+            return existing
+        scheme = db.fund_schemes.find(code)
+        if not scheme:
+            raise HTTPException(status_code=400, detail="AMFI doesn't list that fund. Search again and pick a result.")
+        kind = catalogue.classify_fund(scheme.get("category"), scheme["name"])
+        row = {"symbol": symbol, "name": scheme["name"], "currency": "INR", "category": scheme.get("category"),
+               "isin": scheme.get("isin_growth"), "amfi_scheme_code": code}
+    else:
+        symbol = catalogue.symbol_for_ticker(code)
+        existing = db.instruments.find_visible(symbol, clerk_user_id) if symbol else None
+        if existing:
+            return existing
+        try:
+            found = lookup.find(code) if symbol else None
+        except lookup.LookupUnavailable as e:
+            logger.error(f"Lookup of {code} failed: {e}")
+            raise HTTPException(status_code=502, detail="Company search isn't answering right now. Try again in a minute.")
+        if not found:
+            raise HTTPException(status_code=400, detail="That isn't listed on an exchange the app covers.")
+        quote, result = found["quote"], found["result"]
+        kind = catalogue.classify_company(result["name"], quote.get("quoteType"), quote.get("sector"),
+                                          catalogue.exchange_for_ticker(code))
+        row = {"symbol": symbol, "name": result["name"], "currency": result["currency"], "category": result["category"],
+               "yahoo_ticker": code}
+    db.instruments.add_listing(**row, instrument_type=kind.instrument_type, classified_by=kind.classified_by,
+                               asset_class=kind.asset_class, regions=kind.regions, sectors=kind.sectors)
+    logger.info(f"Added {symbol} to the catalogue from {ref} ({kind.classified_by})")
+    return db.instruments.find_by_symbol(symbol)
+
+
+def _wait_for_price(symbol: str, seconds: float = 12) -> None:
+    """Give a just-added instrument's price time to arrive, so its opening balance has a cost."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        row = db.instruments.find_by_symbol(symbol)
+        if not row or row.get("current_price") not in (None, ""):
+            return
+        time.sleep(1.5)
+    logger.warning(f"{symbol} still has no price after {seconds}s")
+
+
+def _number(value) -> Optional[float]:
+    return float(value) if value not in (None, "") else None
+
+
+def _ref_of(row: Dict) -> str:
+    if row.get("owner_clerk_user_id"):
+        return f"own:{row['symbol']}"
+    return f"amfi:{row['amfi_scheme_code']}" if row.get("amfi_scheme_code") else f"yahoo:{row['yahoo_ticker']}"
+
+
+def _instrument_summary(row: Dict) -> Dict:
+    """What the browser may know about an instrument (never whose it is)."""
+    own = bool(row.get("owner_clerk_user_id"))
+    ticker = row.get("yahoo_ticker")
+    return {
+        "ref": _ref_of(row),
+        "symbol": row["symbol"],
+        "name": row["name"],
+        "instrument_type": row["instrument_type"],
+        "category": row.get("category"),
+        "exchange": catalogue.exchange_for_ticker(ticker).label if ticker else None if own else "AMFI",
+        "currency": row.get("currency") or "INR",
+        "own": own,
+        "classified_by": row.get("classified_by"),
+        "allocation_asset_class": row.get("allocation_asset_class"),
+        "allocation_regions": row.get("allocation_regions"),
+        "allocation_sectors": row.get("allocation_sectors"),
+        "current_price": _number(row.get("current_price")),
+        "prev_close": _number(row.get("prev_close")),
+        "native_price": _number(row.get("native_price")),
+        "fx_rate": _number(row.get("fx_rate")),
+        "price_as_of": row.get("price_as_of"),
+        "price_source": row.get("price_source"),
+        "price_status": row.get("price_status"),
+    }
 
 # API Routes
 
 @app.get("/health")
-async def health_check():
+def health_check():
     """Health check endpoint"""
     return {"status": "healthy", "timestamp": datetime.now().isoformat()}
 
 @app.get("/api/user", response_model=UserResponse)
-async def get_or_create_user(
+def get_or_create_user(
     clerk_user_id: str = Depends(get_current_user_id),
     creds: HTTPAuthorizationCredentials = Depends(clerk_guard)
 ):
@@ -256,7 +369,7 @@ async def get_or_create_user(
         raise HTTPException(status_code=500, detail="Failed to load user profile")
 
 @app.put("/api/user")
-async def update_user(user_update: UserUpdate, clerk_user_id: str = Depends(get_current_user_id)):
+def update_user(user_update: UserUpdate, clerk_user_id: str = Depends(get_current_user_id)):
     """Update user settings"""
 
     try:
@@ -297,7 +410,7 @@ async def update_user(user_update: UserUpdate, clerk_user_id: str = Depends(get_
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/accounts")
-async def list_accounts(clerk_user_id: str = Depends(get_current_user_id)):
+def list_accounts(clerk_user_id: str = Depends(get_current_user_id)):
     """List user's accounts"""
 
     try:
@@ -310,7 +423,7 @@ async def list_accounts(clerk_user_id: str = Depends(get_current_user_id)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/accounts")
-async def create_account(account: AccountCreate, clerk_user_id: str = Depends(get_current_user_id)):
+def create_account(account: AccountCreate, clerk_user_id: str = Depends(get_current_user_id)):
     """Create new account"""
 
     try:
@@ -337,7 +450,7 @@ async def create_account(account: AccountCreate, clerk_user_id: str = Depends(ge
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/accounts/{account_id}")
-async def update_account(account_id: str, account_update: AccountUpdate, clerk_user_id: str = Depends(get_current_user_id)):
+def update_account(account_id: str, account_update: AccountUpdate, clerk_user_id: str = Depends(get_current_user_id)):
     """Update account"""
 
     try:
@@ -365,7 +478,7 @@ async def update_account(account_id: str, account_update: AccountUpdate, clerk_u
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/accounts/{account_id}")
-async def delete_account(account_id: str, clerk_user_id: str = Depends(get_current_user_id)):
+def delete_account(account_id: str, clerk_user_id: str = Depends(get_current_user_id)):
     """Delete an account and all its positions"""
 
     try:
@@ -395,7 +508,7 @@ async def delete_account(account_id: str, clerk_user_id: str = Depends(get_curre
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/accounts/{account_id}/positions")
-async def list_positions(account_id: str, clerk_user_id: str = Depends(get_current_user_id)):
+def list_positions(account_id: str, clerk_user_id: str = Depends(get_current_user_id)):
     """Get positions for account"""
 
     try:
@@ -421,7 +534,7 @@ async def list_positions(account_id: str, clerk_user_id: str = Depends(get_curre
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/positions")
-async def create_position(position: PositionCreate, clerk_user_id: str = Depends(get_current_user_id)):
+def create_position(position: PositionCreate, clerk_user_id: str = Depends(get_current_user_id)):
     """Create position"""
 
     try:
@@ -434,8 +547,8 @@ async def create_position(position: PositionCreate, clerk_user_id: str = Depends
         if account.get('clerk_user_id') != clerk_user_id:
             raise HTTPException(status_code=403, detail="Not authorized")
 
-        symbol = position.symbol.upper()
-        _ensure_instrument(symbol)
+        symbol = _visible_instrument(position.symbol, clerk_user_id)["symbol"]
+        _wait_for_price(symbol)
 
         # The holding's quantity lives in the ledger as an opening balance
         ledger.set_quantity(db, position.account_id, symbol, float(position.quantity), datetime.now(IST).date())
@@ -457,7 +570,7 @@ async def create_position(position: PositionCreate, clerk_user_id: str = Depends
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/positions/{position_id}")
-async def update_position(position_id: str, position_update: PositionUpdate, clerk_user_id: str = Depends(get_current_user_id)):
+def update_position(position_id: str, position_update: PositionUpdate, clerk_user_id: str = Depends(get_current_user_id)):
     """Update position"""
 
     try:
@@ -494,7 +607,7 @@ async def update_position(position_id: str, position_update: PositionUpdate, cle
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/positions/{position_id}")
-async def delete_position(position_id: str, clerk_user_id: str = Depends(get_current_user_id)):
+def delete_position(position_id: str, clerk_user_id: str = Depends(get_current_user_id)):
     """Delete position"""
 
     try:
@@ -520,31 +633,308 @@ async def delete_position(position_id: str, clerk_user_id: str = Depends(get_cur
         logger.error(f"Error deleting position: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/instruments")
-async def list_instruments(clerk_user_id: str = Depends(get_current_user_id)):
-    """Get all available instruments for autocomplete"""
+# ---------------------------------------------------------------------------
+# Search, the catalogue, people's own assets and the watchlist
+# ---------------------------------------------------------------------------
 
+class AddInstrument(BaseModel):
+    ref: str = Field(..., max_length=40, description="The ref of a search result")
+
+
+class OwnAssetIn(BaseModel):
+    name: str = Field(..., max_length=200)
+    kind: str = Field(..., description=f"One of {sorted(catalogue.OWN_KINDS)}")
+    value: float = Field(..., gt=0, le=1e12, description="What one unit is worth, in rupees")
+    valued_on: date
+
+
+class OwnAssetEdit(BaseModel):
+    name: Optional[str] = Field(None, max_length=200)
+    value: Optional[float] = Field(None, gt=0, le=1e12)
+    valued_on: Optional[date] = None
+
+
+SEARCH_MIN, SEARCH_MAX = 2, 60
+COMPANY_SEARCH_DOWN = "Company search isn't answering right now, so these results cover only funds and what's already in the app."
+
+
+def _catalogue_results(rows: List[Dict]) -> List[Dict]:
+    """Catalogue rows in the shape of search results"""
+    results = []
+    for row in rows:
+        summary = _instrument_summary(row)
+        ticker = row.get("yahoo_ticker")
+        results.append({
+            "ref": summary["ref"], "symbol": row["symbol"], "name": row["name"], "instrument_type": row["instrument_type"],
+            "exchange": summary["exchange"] or "Yours", "currency": summary["currency"], "category": row.get("category"),
+            "region": catalogue.exchange_for_ticker(ticker).region if ticker else "india",
+            "sector": None, "owned": summary["own"],
+        })
+    return results
+
+
+def _search(query: str, clerk_user_id: str, limit: int = 20) -> Dict:
+    """Everything that matches, from the catalogue, AMFI's fund list and the exchanges."""
+    with ThreadPoolExecutor(3) as pool:
+        ours = pool.submit(lambda: _catalogue_results(db.instruments.search(query, clerk_user_id)))
+        funds = pool.submit(lambda: db.fund_schemes.search(query) or db.fund_schemes.search(catalogue.fund_wording(query)))
+        companies = pool.submit(lookup.search, query)
+        message, found = None, []
+        try:
+            found = companies.result()
+        except lookup.LookupUnavailable as e:
+            logger.error(f"Company search failed: {e}")
+            message = COMPANY_SEARCH_DOWN
+        sources = (ours.result(), found, [catalogue.fund_result(r) for r in funds.result()])
+    return {"results": catalogue.merge_results(query, *sources, limit=limit), "partial": message is not None, "message": message}
+
+
+@app.get("/api/search")
+def search_everything(
+    q: str = Query(..., description="A name, symbol, ISIN or fund"),
+    clerk_user_id: str = Depends(get_current_user_id),
+):
+    """Companies, funds and the user's own assets matching some text.
+
+    Nothing is stored. When company search is down the response says so
+    (partial and message), so a short list is never mistaken for a full one.
+    """
+    query = " ".join(q.split())[:SEARCH_MAX]
+    if len(query) < SEARCH_MIN:
+        return {"query": query, "results": [], "partial": False, "message": None}
+    return {"query": query, **_search(query, clerk_user_id)}
+
+
+@app.get("/api/instruments")
+def list_instruments(clerk_user_id: str = Depends(get_current_user_id)):
+    """The shared catalogue plus the user's own assets."""
+    return [_instrument_summary(row) for row in db.instruments.visible(clerk_user_id)]
+
+
+@app.post("/api/instruments")
+def add_instrument(body: AddInstrument, clerk_user_id: str = Depends(get_current_user_id)):
+    """Put a search result in the catalogue and have it priced; safe to repeat.
+
+    pricing is true while the price is on its way: poll
+    GET /api/instruments/{symbol} until current_price appears.
+    """
+    row = _add_by_ref(body.ref.strip(), clerk_user_id)
+    pricing = _needs_price(row)
+    if pricing:
+        _request_prices([row["symbol"]])
+    return {**_instrument_summary(row), "pricing": pricing}
+
+
+@app.get("/api/instruments/{symbol}")
+def get_instrument(symbol: str, clerk_user_id: str = Depends(get_current_user_id)):
+    return _instrument_summary(_visible_instrument(symbol, clerk_user_id))
+
+
+@app.post("/api/own-assets", status_code=201)
+def create_own_asset(body: OwnAssetIn, clerk_user_id: str = Depends(get_current_user_id)):
+    """Add something with no market price: a private company, a deposit, a flat. Only its owner sees it."""
+    kind = catalogue.OWN_KINDS.get(body.kind)
+    if not kind:
+        raise HTTPException(status_code=400, detail="Choose what kind of asset it is.")
+    _not_in_future(body.valued_on)
     try:
-        instruments = db.instruments.find_all()
-        # Return simplified list for autocomplete
-        return [
-            {
-                "symbol": inst["symbol"],
-                "name": inst["name"],
-                "instrument_type": inst["instrument_type"],
-                "current_price": float(inst["current_price"]) if inst.get("current_price") else None,
-                "price_as_of": inst.get("price_as_of"),
-                "price_source": inst.get("price_source"),
-                "price_status": inst.get("price_status"),
-            }
-            for inst in instruments
-        ]
-    except Exception as e:
-        logger.error(f"Error fetching instruments: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        name = catalogue.clean_own_name(body.name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    symbol = db.instruments.create_own(
+        clerk_user_id, symbol=catalogue.new_own_symbol(), name=name, category=kind.label,
+        instrument_type=kind.instrument_type, asset_class={kind.asset_class: 100.0},
+        regions={"india": 100.0}, sectors={kind.sector: 100.0},
+    )
+    db.instruments.set_own_value(clerk_user_id, symbol, body.value, body.valued_on)
+    return _instrument_summary(db.instruments.find_visible(symbol, clerk_user_id))
+
+
+@app.put("/api/own-assets/{symbol}")
+def update_own_asset(symbol: str, body: OwnAssetEdit, clerk_user_id: str = Depends(get_current_user_id)):
+    """Rename an own asset, or record what it is worth on a date."""
+    row = _visible_instrument(symbol, clerk_user_id)
+    if not row.get("owner_clerk_user_id"):
+        raise HTTPException(status_code=400, detail="Its price comes from the market, so it can't be changed here.")
+    if body.name is not None:
+        try:
+            db.instruments.rename_own(clerk_user_id, row["symbol"], catalogue.clean_own_name(body.name))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    if body.value is not None:
+        valued_on = body.valued_on or datetime.now(IST).date()
+        _not_in_future(valued_on)
+        db.instruments.set_own_value(clerk_user_id, row["symbol"], body.value, valued_on)
+        ledger.refresh_estimates(db, row["symbol"])
+    return _instrument_summary(db.instruments.find_visible(row["symbol"], clerk_user_id))
+
+
+@app.delete("/api/own-assets/{symbol}")
+def delete_own_asset(symbol: str, clerk_user_id: str = Depends(get_current_user_id)):
+    row = _visible_instrument(symbol, clerk_user_id)
+    if not row.get("owner_clerk_user_id"):
+        raise HTTPException(status_code=400, detail="That isn't one of your own assets.")
+    if not db.instruments.delete_own(clerk_user_id, row["symbol"]):
+        raise HTTPException(status_code=409, detail="You still hold it or have transactions for it. Remove those first.")
+    return {"message": "Asset deleted"}
+
+
+def _rate_on(currency: str, day: date) -> Optional[Dict]:
+    try:
+        return lookup.fx_rate(currency, day)
+    except lookup.LookupUnavailable as e:
+        logger.error(f"Exchange rate lookup failed: {e}")
+        return None
+
+
+@app.get("/api/fx")
+def exchange_rate(
+    currency: str = Query(..., pattern="^[A-Z]{3}$"),
+    on: Optional[date] = Query(None, description="The day, by default today"),
+    clerk_user_id: str = Depends(get_current_user_id),
+):
+    """Rupees per unit of a currency on a day, to convert a foreign trade."""
+    if currency != "INR" and currency not in catalogue.CURRENCIES:
+        raise HTTPException(status_code=400, detail=f"{currency} isn't a supported currency.")
+    day = on or datetime.now(IST).date()
+    _not_in_future(day)
+    rate = _rate_on(currency, day)
+    return rate or {"currency": currency, "rate": None, "as_of": None, "source": None}
+
+
+# --- Company page ---------------------------------------------------------
+
+COMPANY_DISCLAIMER = (
+    "Prices are completed or delayed prices from Yahoo Finance (demo data) or NAVs from AMFI. They describe the past. "
+    "This page shows facts only; it is not investment advice."
+)
+
+
+def _year_range(rows: List[Dict], today: date) -> Optional[Dict]:
+    """Highest and lowest price of the last 52 weeks, from daily highs and lows (or closes for NAVs)."""
+    cutoff = (today - timedelta(days=365)).isoformat()
+    year = [r for r in rows if r["d"] >= cutoff]
+    if not year:
+        return None
+    return {
+        "low": min(r["l"] if r["l"] is not None else r["c"] for r in year),
+        "high": max(r["h"] if r["h"] is not None else r["c"] for r in year),
+        "from": year[0]["d"], "to": year[-1]["d"],
+    }
+
+
+def _company_from_catalogue(row: Dict, clerk_user_id: str, today: date) -> Dict:
+    rows = db.prices.bars(row["symbol"], today - timedelta(days=366))
+    return {
+        **_instrument_summary(row), "added": True,
+        "year_range": None if row.get("owner_clerk_user_id") else _year_range(rows, today),
+        "holdings": db.positions.for_symbol(clerk_user_id, row["symbol"]),
+        "watched": db.watchlist.has(clerk_user_id, row["symbol"]),
+        "quote_currency": "INR", "bars": None,
+    }
+
+
+def _company_preview(ref: str, clerk_user_id: str, today: date) -> Dict:
+    """Facts about something nobody has added, read from the source and not stored."""
+    source, code = ref.split(":", 1)
+    base = {"ref": ref, "added": False, "own": False, "holdings": [], "watched": False, "fx_rate": None, "price_status": "ok"}
+    if source == "amfi":
+        scheme = db.fund_schemes.find(code)
+        if not scheme:
+            raise HTTPException(status_code=400, detail="AMFI doesn't list that fund.")
+        kind = catalogue.classify_fund(scheme.get("category"), scheme["name"])
+        nav = _number(scheme.get("nav"))
+        return {
+            **base, **catalogue.fund_result(scheme), "classified_by": kind.classified_by, "fund_house": scheme.get("fund_house"),
+            "allocation_asset_class": kind.asset_class, "allocation_sectors": kind.sectors, "allocation_regions": kind.regions,
+            "current_price": nav, "prev_close": None, "native_price": None, "price_source": "amfi",
+            "price_as_of": f"{scheme['nav_date']}T00:00:00+05:30" if scheme.get("nav_date") else None,
+            "year_range": None, "quote_currency": "INR", "bars": None,
+        }
+    try:
+        found = lookup.find(code)
+        prices = lookup.preview(code) if found else None
+    except lookup.LookupUnavailable as e:
+        logger.error(f"Company preview for {code} failed: {e}")
+        raise HTTPException(status_code=502, detail="Company data isn't answering right now. Try again in a minute.")
+    if not found:
+        raise HTTPException(status_code=400, detail="That isn't listed on an exchange the app covers.")
+    result = found["result"]
+    kind = catalogue.classify_company(result["name"], found["quote"].get("quoteType"), result["sector"], catalogue.exchange_for_ticker(code))
+    rupees = result["currency"] == "INR"
+    price = (prices or {}).get("price")
+    rows = (prices or {}).get("rows") or []
+    return {
+        **base, **result, "classified_by": kind.classified_by,
+        "allocation_asset_class": kind.asset_class, "allocation_sectors": kind.sectors, "allocation_regions": kind.regions,
+        "current_price": price if rupees else None, "native_price": None if rupees else price,
+        "prev_close": (prices or {}).get("prev_close"), "price_source": "yahoo", "price_as_of": (prices or {}).get("as_of"),
+        "price_status": "ok" if price else "missing",
+        # What prev_close, year_range and bars are in: rupees once added, the listing's own currency until then
+        "quote_currency": result["currency"],
+        "year_range": _year_range(rows, today), "bars": _bars_payload(result["symbol"], "1y", rows, lookup.SOURCE),
+    }
+
+
+@app.get("/api/company")
+def company(
+    ref: str = Query(..., max_length=40, description="The ref of a search result, or own:SYMBOL"),
+    clerk_user_id: str = Depends(get_current_user_id),
+):
+    """Facts about one company, fund or own asset. Opening something nobody has added stores nothing."""
+    ref = ref.strip()
+    today = datetime.now(IST).date()
+    if ref.startswith("own:"):
+        body = _company_from_catalogue(_visible_instrument(ref[4:], clerk_user_id), clerk_user_id, today)
+    else:
+        if not catalogue.REF_PATTERN.match(ref):
+            raise HTTPException(status_code=400, detail="That isn't something the search returned.")
+        source, code = ref.split(":", 1)
+        symbol = catalogue.symbol_for_scheme(code) if source == "amfi" else catalogue.symbol_for_ticker(code)
+        row = db.instruments.find_visible(symbol, clerk_user_id) if symbol else None
+        body = _company_from_catalogue(row, clerk_user_id, today) if row else _company_preview(ref, clerk_user_id, today)
+        body["pricing"] = bool(row) and _needs_price(row)
+        if body["pricing"]:
+            _request_prices([row["symbol"]])
+    return {**body, "disclaimer": COMPANY_DISCLAIMER}
+
+
+# --- Watchlist ------------------------------------------------------------
+
+@app.get("/api/watchlist")
+def get_watchlist(clerk_user_id: str = Depends(get_current_user_id)):
+    return {"items": [{**_instrument_summary(row), "watched_since": row["watched_since"]} for row in db.watchlist.list(clerk_user_id)],
+            "limit": db.watchlist.LIMIT}
+
+
+@app.post("/api/watchlist", status_code=201)
+def watch(body: AddInstrument, clerk_user_id: str = Depends(get_current_user_id)):
+    """Follow a search result without holding it. The pricer keeps it up to date."""
+    if body.ref.startswith("own:"):
+        raise HTTPException(status_code=400, detail="You value that one yourself, so there's nothing to watch.")
+    watched = db.watchlist.list(clerk_user_id)
+    row = _add_by_ref(body.ref.strip(), clerk_user_id)
+    if row["symbol"] not in {w["symbol"] for w in watched} and len(watched) >= db.watchlist.LIMIT:
+        raise HTTPException(status_code=400, detail=f"A watchlist holds {db.watchlist.LIMIT}. Remove one first.")
+    db.watchlist.add(clerk_user_id, row["symbol"])
+    pricing = _needs_price(row)
+    if pricing:
+        _request_prices([row["symbol"]])
+    return {**_instrument_summary(row), "pricing": pricing}
+
+
+@app.delete("/api/watchlist/{symbol}")
+def unwatch(symbol: str, clerk_user_id: str = Depends(get_current_user_id)):
+    db.watchlist.remove(clerk_user_id, symbol.strip().upper())
+    return {"message": "Removed"}
+
+
+# ---------------------------------------------------------------------------
+# Analysis jobs
+# ---------------------------------------------------------------------------
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
-async def trigger_analysis(request: AnalyzeRequest, clerk_user_id: str = Depends(get_current_user_id)):
+def trigger_analysis(request: AnalyzeRequest, clerk_user_id: str = Depends(get_current_user_id)):
     """Trigger portfolio analysis"""
 
     try:
@@ -576,25 +966,23 @@ async def trigger_analysis(request: AnalyzeRequest, clerk_user_id: str = Depends
             request_payload=request.model_dump()
         )
 
-        # Get the created job
-        job = db.jobs.find_by_id(job_id)
-
-        # Send to SQS
-        if SQS_QUEUE_URL:
-            message = {
-                'job_id': str(job_id),
-                'clerk_user_id': clerk_user_id,
-                'analysis_type': request.analysis_type,
-                'options': request.options
-            }
-
+        message = {
+            'job_id': str(job_id),
+            'clerk_user_id': clerk_user_id,
+            'analysis_type': request.analysis_type,
+            'options': request.options
+        }
+        try:
             sqs_client.send_message(
                 QueueUrl=SQS_QUEUE_URL,
                 MessageBody=json.dumps(message)
             )
-            logger.info(f"Sent analysis job to SQS: {job_id}")
-        else:
-            logger.warning("SQS_QUEUE_URL not configured, job created but not queued")
+        except Exception as e:
+            # Not queued, so no agent will ever pick it up: don't leave it "pending"
+            logger.error(f"Couldn't queue analysis job {job_id}: {e}")
+            db.jobs.update_status(str(job_id), 'failed', error_message="The analysis couldn't be started.")
+            raise HTTPException(status_code=503, detail="The analysis couldn't be started. Please try again shortly.")
+        logger.info(f"Sent analysis job to SQS: {job_id}")
 
         return AnalyzeResponse(
             job_id=str(job_id),
@@ -608,7 +996,7 @@ async def trigger_analysis(request: AnalyzeRequest, clerk_user_id: str = Depends
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/ai-feedback", status_code=201)
-async def report_ai_problem(feedback: AiFeedbackIn, clerk_user_id: str = Depends(get_current_user_id)):
+def report_ai_problem(feedback: AiFeedbackIn, clerk_user_id: str = Depends(get_current_user_id)):
     """Record a problem a user found in AI-written text, for a person to review."""
     if feedback.surface not in db.ai_feedback.SURFACES:
         raise HTTPException(status_code=400, detail="Choose where the problem is.")
@@ -637,7 +1025,7 @@ async def report_ai_problem(feedback: AiFeedbackIn, clerk_user_id: str = Depends
         raise HTTPException(status_code=500, detail="Couldn't save the report. Try again.")
 
 @app.get("/api/jobs/{job_id}")
-async def get_job_status(job_id: str, clerk_user_id: str = Depends(get_current_user_id)):
+def get_job_status(job_id: str, clerk_user_id: str = Depends(get_current_user_id)):
     """Get job status and results"""
 
     try:
@@ -659,7 +1047,7 @@ async def get_job_status(job_id: str, clerk_user_id: str = Depends(get_current_u
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/jobs")
-async def list_jobs(
+def list_jobs(
     fields: str = "full",
     limit: int = 100,
     clerk_user_id: str = Depends(get_current_user_id),
@@ -686,65 +1074,12 @@ async def list_jobs(
         raise HTTPException(status_code=500, detail=str(e))
 
 # ---------------------------------------------------------------------------
-# Market context (index-level only; written daily by backend/market)
+# Delayed prices: DynamoDB only, written by backend/pricer
 # ---------------------------------------------------------------------------
 
-MARKET_METHOD_VERSION = os.getenv("MARKET_METHOD_VERSION", "v1-expanding")
-MARKET_CHARTS = {"valuation", "turbulence", "perspective"}
-MARKET_RANGES = {"1y": 1, "5y": 5, "10y": 10, "max": None}
-MARKET_DISCLAIMER = (
-    "Index statistics describe the past and do not predict future returns. "
-    "Nifty 50 and India VIX closes are end of day from Yahoo Finance (demo data); "
-    "valuation and total-return history is from NSE Indices. This is not investment advice."
-)
-
-
-@app.get("/api/market/context")
-async def market_context(clerk_user_id: str = Depends(get_current_user_id)):
-    """The latest market_signals row plus the NSE session state.
-
-    Kept behind sign-in: serving it publicly would count as open-website
-    display under the data licences (plan section 7.3).
-    """
-    try:
-        now = datetime.now(timezone.utc)
-        today = now.date()
-        holidays = db.market.holidays(today - timedelta(days=7), today + timedelta(days=45))
-        session = session_state(now, holidays)
-        signal = db.market.latest_signal(MARKET_METHOD_VERSION)
-        if not signal:
-            return {"available": False, "session": session, "disclaimer": MARKET_DISCLAIMER}
-
-        indicators = signal.get("indicators") or {}
-        valuation = dict(indicators.get("valuation") or {})
-        valuation["history"] = signal.get("history_stats")
-        return {
-            "available": True,
-            "as_of": signal["as_of"],
-            "computed_at": signal.get("created_at"),
-            "method_version": signal["method_version"],
-            "session": session,
-            "index": indicators.get("index"),
-            "valuation": valuation,
-            "turbulence": indicators.get("turbulence"),
-            "breaks": (indicators.get("breaks") or {}).get("registered", []),
-            "coverage": indicators.get("coverage"),
-            "narrative": signal.get("narrative"),
-            "disclaimer": MARKET_DISCLAIMER,
-        }
-    except Exception as e:
-        logger.error(f"Error loading market context: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# ---------------------------------------------------------------------------
-# Delayed intraday prices (Phase 5): DynamoDB only, written by backend/pricer
-# ---------------------------------------------------------------------------
-
-SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9&._-]{0,19}$")
 SNAPSHOT_DISCLAIMER = (
     "Prices are delayed by at least 15 minutes and come from Yahoo Finance (demo data, not licensed "
-    "for public display). Index levels describe the market, not any holding. This is not investment advice."
+    "for public display). This is not investment advice."
 )
 
 
@@ -759,25 +1094,20 @@ def _symbol_list(text: Optional[str], limit: int) -> List[str]:
 
 
 @app.get("/api/market/snapshot")
-async def market_snapshot(
-    symbols: Optional[str] = Query(None, description="Comma-separated symbols, at most 50"),
-    intraday: Optional[str] = Query(None, description="Index ids for today's 5-minute points, e.g. NIFTY50"),
+def market_snapshot(
+    symbols: Optional[str] = Query(None, description="Comma-separated symbols, at most 99"),
     clerk_user_id: str = Depends(get_current_user_id),
 ):
-    """The latest delayed prices for the indices and the given symbols, plus the session state.
+    """The latest delayed prices for the given symbols, plus the session state.
 
     Reads only DynamoDB (src/market_live.py), never Aurora, so open tabs can
-    poll it every minute while NSE is open. Behind sign-in like the rest of
-    /api/market/* (plan section 7.3).
+    poll it every minute while NSE is open. Behind sign-in: serving it publicly
+    would count as open-website display under the data licences (plan section 7.3).
     """
     started = time.perf_counter()
     wanted = _symbol_list(symbols, market_live.MAX_SYMBOLS)
-    series = _symbol_list(intraday, len(market_live.INDICES))
-    unknown = [s for s in series if s not in market_live.INDICES]
-    if unknown:
-        raise HTTPException(status_code=400, detail=f"intraday must be one of {sorted(market_live.INDICES)}")
     try:
-        body = market_live.read_snapshot(wanted, datetime.now(timezone.utc), series)
+        body = market_live.read_snapshot(wanted, datetime.now(timezone.utc))
     except Exception as e:
         logger.error(f"Error reading the market snapshot: {e}")
         raise HTTPException(status_code=503, detail="Delayed prices are unavailable right now. Please try again shortly.")
@@ -789,19 +1119,17 @@ async def market_snapshot(
 
 
 BAR_RANGES = {"6m": 183, "1y": 366, "3y": 1096, "max": None}
-BAR_SOURCES = {"yahoo": "Yahoo Finance (demo data)", "amfi": "AMFI"}
+BAR_SOURCES = {"yahoo": "Yahoo Finance (demo data)", "amfi": "AMFI", "owner": "Your own valuations"}
 
 
 @app.get("/api/instruments/{symbol}/bars")
-async def instrument_bars(
+def instrument_bars(
     symbol: str,
     range_: str = Query("1y", alias="range"),
     clerk_user_id: str = Depends(get_current_user_id),
 ):
     """Daily bars for the chart on a holding's detail: OHLC for exchange prices, closes for NAVs."""
-    symbol = symbol.strip().upper()
-    if not SYMBOL_PATTERN.match(symbol):
-        raise HTTPException(status_code=400, detail="Not a symbol.")
+    symbol = _visible_instrument(symbol, clerk_user_id)["symbol"]
     if range_ not in BAR_RANGES:
         raise HTTPException(status_code=400, detail=f"range must be one of {list(BAR_RANGES)}")
     days = BAR_RANGES[range_]
@@ -811,8 +1139,11 @@ async def instrument_bars(
     except Exception as e:
         logger.error(f"Error loading bars for {symbol}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    return _bars_payload(symbol, range_, rows, ", ".join(sorted({BAR_SOURCES.get(r["source"], r["source"]) for r in rows})))
+
+
+def _bars_payload(symbol: str, range_: str, rows: List[Dict], source: str) -> Dict:
     ohlc = bool(rows) and all(r["o"] is not None and r["h"] is not None and r["l"] is not None for r in rows)
-    sources = sorted({r["source"] for r in rows})
     return {
         "symbol": symbol,
         "range": range_,
@@ -820,44 +1151,9 @@ async def instrument_bars(
         "fields": ["d", "o", "h", "l", "c"] if ohlc else ["d", "c"],
         "rows": [[r["d"], r["o"], r["h"], r["l"], r["c"]] if ohlc else [r["d"], r["c"]] for r in rows],
         "as_of": rows[-1]["d"] if rows else None,
-        "source": ", ".join(BAR_SOURCES.get(s, s) for s in sources),
+        "source": source,
     }
 
-
-def _rows_since(table: Optional[Dict], cutoff: str) -> Optional[Dict]:
-    """Keep chart rows dated on or after cutoff (dates are ISO strings, first field)."""
-    if not table or "rows" not in table:
-        return table
-    return {**table, "rows": [row for row in table["rows"] if row[0] >= cutoff]}
-
-
-@app.get("/api/market/history")
-async def market_history(
-    chart: str,
-    range_: str = Query("max", alias="range"),
-    clerk_user_id: str = Depends(get_current_user_id),
-):
-    """One precomputed Market page chart, trimmed to the requested range."""
-    if chart not in MARKET_CHARTS:
-        raise HTTPException(status_code=400, detail=f"chart must be one of {sorted(MARKET_CHARTS)}")
-    if range_ not in MARKET_RANGES:
-        raise HTTPException(status_code=400, detail=f"range must be one of {list(MARKET_RANGES)}")
-    try:
-        row = db.market.chart(chart, MARKET_METHOD_VERSION)
-        if not row:
-            return {"chart": chart, "available": False}
-        payload = row["payload"]
-        years = MARKET_RANGES[range_]
-        if years and payload.get("available"):
-            as_of = datetime.fromisoformat(row["as_of"])
-            cutoff = (as_of - timedelta(days=round(365.25 * years))).date().isoformat()
-            payload = _rows_since(payload, cutoff)
-            if "vix" in payload:
-                payload["vix"] = _rows_since(payload["vix"], cutoff)
-        return {"chart": chart, "range": range_, "as_of": row["as_of"], "method_version": MARKET_METHOD_VERSION, **payload}
-    except Exception as e:
-        logger.error(f"Error loading market chart {chart}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
 # ---------------------------------------------------------------------------
 # Transactions (Phase 3): the ledger behind each holding's quantity and cost
@@ -874,6 +1170,9 @@ class TransactionIn(BaseModel):
     fees: float = Field(0, ge=0)
     note: Optional[str] = Field(None, max_length=500)
     update_cash: bool = False
+    # A price in the listing's own currency instead of rupees; without a rate, that day's is used
+    native_price: Optional[float] = Field(None, gt=0)
+    fx_rate: Optional[float] = Field(None, gt=0)
 
 
 class TransactionEdit(BaseModel):
@@ -890,6 +1189,9 @@ class TransactionImport(BaseModel):
     csv: str = Field(..., max_length=2_000_000)
     update_cash: bool = False
     dry_run: bool = True
+    matches: Dict[str, str] = Field(default_factory=dict, description="Name in the file -> ref of what it is, or skip")
+    foreign_prices: Optional[Literal["native", "inr"]] = Field(
+        None, description="Whether the file prices foreign listings in their own currency or in rupees")
 
 
 def _not_in_future(day: Optional[date]) -> None:
@@ -911,7 +1213,7 @@ def _owned_transaction(txn_id: str, clerk_user_id: str) -> Dict:
 
 
 @app.get("/api/transactions")
-async def list_transactions(
+def list_transactions(
     account_id: Optional[str] = None,
     symbol: Optional[str] = None,
     clerk_user_id: str = Depends(get_current_user_id),
@@ -924,21 +1226,35 @@ async def list_transactions(
 
 
 @app.get("/api/transactions/template")
-async def transactions_template(clerk_user_id: str = Depends(get_current_user_id)):
+def transactions_template(clerk_user_id: str = Depends(get_current_user_id)):
     """The CSV layout the importer reads, with three example rows."""
     return {"filename": "samruddhi-transactions-template.csv", "csv": TRANSACTIONS_TEMPLATE}
 
 
+def _rupee_price(body: TransactionIn, instrument: Optional[Dict]) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """(price in rupees, native price, rate): converts a price entered in the listing's own currency."""
+    if body.native_price is None:
+        return body.price, None, None
+    currency = (instrument or {}).get("currency") or "INR"
+    if currency == "INR":
+        return body.native_price, None, None
+    rate = body.fx_rate or (_rate_on(currency, body.trade_date) or {}).get("rate")
+    if not rate:
+        raise ValueError(f"No {currency} exchange rate for that day. Enter the rate you paid, or the price in rupees.")
+    return body.native_price * rate, body.native_price, rate
+
+
 @app.post("/api/transactions")
-async def create_transaction(body: TransactionIn, clerk_user_id: str = Depends(get_current_user_id)):
+def create_transaction(body: TransactionIn, clerk_user_id: str = Depends(get_current_user_id)):
     _owned_account(body.account_id, clerk_user_id)
     _not_in_future(body.trade_date)
-    symbol = body.symbol.strip().upper() if body.symbol and body.symbol.strip() else None
+    instrument = _visible_instrument(body.symbol, clerk_user_id) if body.symbol and body.symbol.strip() else None
     try:
-        if symbol:
-            _ensure_instrument(symbol)
-        txn = Txn(body.txn_type, body.trade_date, symbol, float(body.quantity or 0.0), body.price, body.amount, body.fees)
-        txn_id = ledger.add(db, body.account_id, txn, update_cash=body.update_cash, note=body.note)
+        price, native_price, fx_rate = _rupee_price(body, instrument)
+        txn = Txn(body.txn_type, body.trade_date, instrument["symbol"] if instrument else None, float(body.quantity or 0.0),
+                  price, body.amount, body.fees)
+        txn_id = ledger.add(db, body.account_id, txn, update_cash=body.update_cash, note=body.note,
+                            native_price=native_price, fx_rate=fx_rate)
         return db.transactions.get(txn_id)
     except ledger.LedgerConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
@@ -947,7 +1263,7 @@ async def create_transaction(body: TransactionIn, clerk_user_id: str = Depends(g
 
 
 @app.put("/api/transactions/{txn_id}")
-async def update_transaction(txn_id: str, body: TransactionEdit, clerk_user_id: str = Depends(get_current_user_id)):
+def update_transaction(txn_id: str, body: TransactionEdit, clerk_user_id: str = Depends(get_current_user_id)):
     row = _owned_transaction(txn_id, clerk_user_id)
     changes = body.model_dump(exclude_unset=True)
     _not_in_future(changes.get("trade_date"))
@@ -961,7 +1277,7 @@ async def update_transaction(txn_id: str, body: TransactionEdit, clerk_user_id: 
 
 
 @app.delete("/api/transactions/{txn_id}")
-async def delete_transaction(txn_id: str, clerk_user_id: str = Depends(get_current_user_id)):
+def delete_transaction(txn_id: str, clerk_user_id: str = Depends(get_current_user_id)):
     row = _owned_transaction(txn_id, clerk_user_id)
     try:
         ledger.remove(db, row)
@@ -970,13 +1286,104 @@ async def delete_transaction(txn_id: str, clerk_user_id: str = Depends(get_curre
         raise HTTPException(status_code=409, detail=str(e))
 
 
+def _import_keys(rows: List[Dict]) -> List[Dict]:
+    """Each thing a file names once, with how many rows name it."""
+    keys: Dict[str, Dict] = {}
+    for row in rows:
+        key = row["txn"].symbol
+        if key:
+            entry = keys.setdefault(key, {"key": key, "isin": row["isin"], "name": row["name"], "rows": 0})
+            entry["rows"] += 1
+    return list(keys.values())
+
+
+def _plain_name(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", re.sub(r"\b(option|plan)\b", "", (text or "").lower()))
+
+
+def _match_key(entry: Dict, known: Dict[str, Dict], schemes: Dict[str, Dict], clerk_user_id: str) -> Dict:
+    """Match one name from a file by ISIN, then exact symbol, then exact name. Anything less certain is for the user to settle."""
+    key, name = entry["key"], entry["name"]
+    isin = entry["isin"] or (key if lookup.looks_like_isin(key) else None)
+
+    def matched(result: Dict) -> Dict:
+        return {**entry, "status": "matched", "match": result, "options": [], "partial": False}
+
+    if isin in schemes:
+        return matched(catalogue.fund_result(schemes[isin]))
+    if key in known:
+        return matched(known[key])
+
+    options, partial = [], False
+    for text in dict.fromkeys(t for t in (isin, key, name) if t):
+        found = _search(text, clerk_user_id, limit=8)
+        partial = partial or found["partial"]
+        options = found["results"]
+        listed = [r for r in options if r["region"] == "india" and not r.get("owned")]
+        if text == isin and len(listed) == 1:
+            return matched(listed[0])
+        if text == key:
+            exact = [r for r in listed if r["symbol"] in (key, f"{key}.BO")]
+            if exact:
+                return matched(exact[0])
+        same_name = [r for r in options if _plain_name(r["name"]) == _plain_name(name or key)]
+        if len(same_name) == 1:
+            return matched(same_name[0])
+        if options:
+            break
+    return {**entry, "status": "choose" if options else "not_found", "match": None, "options": options, "partial": partial}
+
+
+def _match_import(rows: List[Dict], clerk_user_id: str) -> List[Dict]:
+    keys = _import_keys(rows)
+    known = {r["symbol"]: r for r in _catalogue_results(
+        db.instruments.visible(clerk_user_id, [k["key"] for k in keys if SYMBOL_PATTERN.match(k["key"])]))}
+    isins = {k["isin"] or k["key"] for k in keys if lookup.looks_like_isin(k["isin"] or k["key"])}
+    schemes = db.fund_schemes.by_isins(sorted(isins))
+    with ThreadPoolExecutor(6) as pool:
+        return list(pool.map(lambda k: _match_key(k, known, schemes, clerk_user_id), keys))
+
+
+def _foreign_rows_to_rupees(rows: List[Dict], currencies: Dict[str, str], foreign_prices: Optional[str]) -> None:
+    """Convert the rows of foreign listings to rupees at each day's rate, when the file is in their own currency.
+
+    A CSV doesn't say what currency its prices are in, so the user has to.
+    """
+    foreign = [r for r in rows if currencies.get(r["txn"].symbol, "INR") != "INR"]
+    if not foreign or foreign_prices == "inr":
+        return
+    if foreign_prices is None:
+        raise HTTPException(status_code=400, detail="This file has foreign shares. Say whether their prices are in rupees or in their own currency.")
+    for currency in {currencies[r["txn"].symbol] for r in foreign}:
+        mine = [r for r in foreign if currencies[r["txn"].symbol] == currency]
+        try:
+            rates = lookup.fx_rates(currency, [r["txn"].trade_date for r in mine])
+        except lookup.LookupUnavailable as e:
+            logger.error(f"Exchange rates for an import failed: {e}")
+            raise HTTPException(status_code=502, detail="Exchange rates aren't answering right now. Try again in a minute.")
+        for row in mine:
+            txn = row["txn"]
+            rate = (rates[txn.trade_date] or {}).get("rate")
+            if not rate:
+                raise HTTPException(status_code=400, detail=f"No {currency} exchange rate for line {row['line']}, {txn.trade_date}. Leave that company out and record it by hand.")
+            if txn.price is not None:
+                row["native_price"], row["fx_rate"] = txn.price, rate
+                txn.price *= rate
+            if txn.amount is not None:
+                txn.amount *= rate
+            txn.fees *= rate
+
+
 @app.post("/api/transactions/import")
-async def import_transactions(body: TransactionImport, clerk_user_id: str = Depends(get_current_user_id)):
-    """Preview (dry_run) or record a CSV of transactions into one account."""
+def import_transactions(body: TransactionImport, clerk_user_id: str = Depends(get_current_user_id)):
+    """Preview (dry_run) or record a CSV of transactions into one account.
+
+    The preview matches every company or fund the file names. Recording needs
+    all of them settled: matches maps each name in the file to the ref of the
+    search result it means, or to "skip" to leave its rows out.
+    """
     _owned_account(body.account_id, clerk_user_id)
     parsed = parse_transactions_csv(body.csv)
-    symbols = sorted({r["txn"].symbol for r in parsed["rows"] if r["txn"].symbol})
-    known = {i["symbol"] for i in db.instruments.find_all()}
     if body.dry_run:
         return {
             "dry_run": True,
@@ -990,26 +1397,39 @@ async def import_transactions(body: TransactionImport, clerk_user_id: str = Depe
                 for r in parsed["rows"]
             ],
             "errors": parsed["errors"],
-            "new_symbols": [s for s in symbols if s not in known],
+            "instruments": _match_import(parsed["rows"], clerk_user_id),
         }
+
+    names = [k["key"] for k in _import_keys(parsed["rows"])]
+    unsettled = [n for n in names if not body.matches.get(n)]
+    if unsettled:
+        raise HTTPException(status_code=400, detail=f"Choose what {unsettled[0]} is, or leave its rows out, before importing.")
+    added = {n: _add_by_ref(body.matches[n], clerk_user_id) for n in names if body.matches[n] != "skip"}
+    _request_prices(sorted({r["symbol"] for r in added.values() if _needs_price(r)}))
+    rows = []
+    for row in parsed["rows"]:
+        name = row["txn"].symbol
+        if name and name not in added:
+            continue
+        if name:
+            row["txn"].symbol = added[name]["symbol"]
+        rows.append(row)
+    _foreign_rows_to_rupees(rows, {r["symbol"]: r.get("currency") or "INR" for r in added.values()}, body.foreign_prices)
     try:
-        for symbol in symbols:
-            if symbol not in known:
-                _ensure_instrument(symbol)
-        result = ledger.import_rows(db, body.account_id, parsed["rows"], update_cash=body.update_cash)
+        result = ledger.import_rows(db, body.account_id, rows, update_cash=body.update_cash)
     except ledger.LedgerConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
-    return {"dry_run": False, **result, "errors": sorted(parsed["errors"] + result["errors"], key=lambda e: e["line"])}
+    return {"dry_run": False, **result, "skipped": len(parsed["rows"]) - len(rows),
+            "errors": sorted(parsed["errors"] + result["errors"], key=lambda e: e["line"])}
 
 
 # ---------------------------------------------------------------------------
-# Performance (Phase 3): XIRR, absolute return and the Nifty 50 on the same flows
+# Performance: XIRR and absolute return on the user's own cash flows
 # ---------------------------------------------------------------------------
 
 PERFORMANCE_DISCLAIMER = (
     "Returns are worked out from the transactions and opening balances you recorded, at the latest prices "
-    "in the app. They describe the past and do not predict future returns. The Nifty 50 comparison invests "
-    "the same rupees on the same dates in the index; it is not a recommendation."
+    "in the app. They describe the past and do not predict future returns."
 )
 
 
@@ -1018,7 +1438,7 @@ def _series(rows: List[Dict]) -> Series:
 
 
 @app.get("/api/portfolio/performance")
-async def portfolio_performance(
+def portfolio_performance(
     range_: str = Query("1y", alias="range"),
     clerk_user_id: str = Depends(get_current_user_id),
 ):
@@ -1032,16 +1452,22 @@ async def portfolio_performance(
         today = datetime.now(IST).date()
         first = min(t.trade_date for t in txns)
         symbols = sorted({t.symbol for t in txns if t.symbol})
-        catalogue = {i["symbol"]: i for i in db.instruments.find_all()}
+        instruments = {i["symbol"]: i for i in db.instruments.visible(clerk_user_id, symbols)}
 
         def price(symbol: str) -> Optional[float]:
-            value = (catalogue.get(symbol) or {}).get("current_price")
-            return float(value) if value not in (None, "") and float(value) > 0 else None
+            value = _number((instruments.get(symbol) or {}).get("current_price"))
+            return value if value and value > 0 else None
 
-        closes = {s: _series(db.prices.closes(s, first - timedelta(days=10))) for s in symbols}
-        indices = {sid: _series(db.prices.series(sid, first - timedelta(days=10))) for sid in ("NIFTY50_TRI", "NIFTY50")}
+        with ThreadPoolExecutor(8) as pool:
+            closes = dict(zip(symbols, pool.map(lambda s: _series(db.prices.closes(s, first - timedelta(days=10))), symbols)))
+        for symbol, instrument in instruments.items():
+            if instrument.get("owner_clerk_user_id"):
+                closes[symbol] = performance.own_asset_series(closes[symbol], [t for t in txns if t.symbol == symbol])
         estimates = [r["symbol"] for r in rows if r["txn_type"] == "opening_balance" and r["source"] == "system"]
-        result = performance.compute(txns, {s: price(s) for s in symbols}, closes, indices, today, range_, estimates)
+        result = performance.compute(txns, {s: price(s) for s in symbols}, closes, today, range_, estimates)
+        names = {i["symbol"]: i["name"] for i in instruments.values()}
+        for holding in result.get("holdings", []) + (result.get("coverage") or {}).get("excluded", []):
+            holding["name"] = names.get(holding["symbol"])
         result["disclaimer"] = PERFORMANCE_DISCLAIMER
         return result
     except Exception as e:
@@ -1050,71 +1476,13 @@ async def portfolio_performance(
 
 
 @app.get("/api/projection/assumptions")
-async def projection_assumptions(clerk_user_id: str = Depends(get_current_user_id)):
+def projection_assumptions(clerk_user_id: str = Depends(get_current_user_id)):
     """The retirement projection's assumptions, shared by the Goals page and the Retirement agent."""
     return PROJECTION_ASSUMPTIONS
 
 
-# ---------------------------------------------------------------------------
-# Lump sum vs staggered explorer (Phase 3, index level only)
-# ---------------------------------------------------------------------------
-
-LIQUID_YIELD_SYMBOL = os.getenv("LIQUID_YIELD_SYMBOL", "HDFCLIQF")
-FALLBACK_CASH_YIELD = 0.06
-DEPLOYMENT_DISCLAIMER = (
-    "Historical Nifty 50 outcomes from every start date, not a forecast and not a recommendation. Start dates "
-    "overlap, so the periods are not independent, and the cheapest-valuation results rest on a few market crises. "
-    "Data ends at least 30 days ago. Investment in securities market are subject to market risks."
-)
-
-
-def _liquid_yield(today: date) -> Dict:
-    """Default yield on waiting cash: a liquid fund's NAV growth over the last 12 months."""
-    navs = _series(db.prices.closes(LIQUID_YIELD_SYMBOL, today - timedelta(days=400)))
-    if navs and navs.first <= navs.last - timedelta(days=360):
-        start = navs.at(navs.last - timedelta(days=365))
-        if start:
-            return {"value": round(navs.values[-1] / start - 1, 4), "as_of": navs.last.isoformat(),
-                    "basis": "Last 12 months' growth in a liquid fund's NAV (AMFI)"}
-    return {"value": FALLBACK_CASH_YIELD, "as_of": None, "basis": "A round 6%; no liquid-fund NAV history is loaded"}
-
-
-@app.get("/api/market/deployment-history")
-async def deployment_history(
-    months: int = 6,
-    cash_yield: Optional[float] = None,
-    clerk_user_id: str = Depends(get_current_user_id),
-):
-    if months not in explorer.PLANS:
-        raise HTTPException(status_code=400, detail=f"months must be one of {list(explorer.PLANS)}")
-    if cash_yield is not None and not 0 <= cash_yield <= 0.15:
-        raise HTTPException(status_code=400, detail="cash_yield must be between 0 and 0.15")
-    try:
-        row = db.market.chart("deployment", MARKET_METHOD_VERSION)
-        if not row or not row["payload"].get("available"):
-            return {"available": False, "disclaimer": DEPLOYMENT_DISCLAIMER}
-        table = row["payload"]
-        default_yield = _liquid_yield(datetime.now(IST).date())
-        chosen = default_yield["value"] if cash_yield is None else cash_yield
-        return {
-            "available": True,
-            "as_of": row["as_of"],
-            "method_version": MARKET_METHOD_VERSION,
-            "series": table["series"],
-            "source": table["source"],
-            "data_until": table["data_until"],
-            "step_trading_days": table["step_trading_days"],
-            "has_temperature": table["has_temperature"],
-            "default_cash_yield": default_yield,
-            **explorer.explore(table, months, chosen),
-            "disclaimer": DEPLOYMENT_DISCLAIMER,
-        }
-    except Exception as e:
-        logger.error(f"Error loading deployment history: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
-
 @app.delete("/api/reset-accounts")
-async def reset_accounts(clerk_user_id: str = Depends(get_current_user_id)):
+def reset_accounts(clerk_user_id: str = Depends(get_current_user_id)):
     """Delete all accounts for the current user"""
 
     try:
@@ -1146,7 +1514,7 @@ async def reset_accounts(clerk_user_id: str = Depends(get_current_user_id)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/populate-test-data")
-async def populate_test_data(clerk_user_id: str = Depends(get_current_user_id)):
+def populate_test_data(clerk_user_id: str = Depends(get_current_user_id)):
     """Populate test data for the current user"""
 
     try:
@@ -1154,81 +1522,6 @@ async def populate_test_data(clerk_user_id: str = Depends(get_current_user_id)):
         user = db.users.find_by_clerk_id(clerk_user_id)
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
-
-        # Define missing instruments that might not be in the database
-        # (individual Indian stocks - the ETFs/mutual funds referenced in accounts_data
-        # below are expected to already exist via seed_data.py's INSTRUMENTS catalog)
-        missing_instruments = {
-            "RELIANCE": {
-                "name": "Reliance Industries Ltd.",
-                "type": "stock",
-                "current_price": 2850.00,
-                "allocation_regions": {"india": 100},
-                "allocation_sectors": {"energy": 100},
-                "allocation_asset_class": {"equity": 100}
-            },
-            "TCS": {
-                "name": "Tata Consultancy Services Ltd.",
-                "type": "stock",
-                "current_price": 3850.00,
-                "allocation_regions": {"india": 100},
-                "allocation_sectors": {"technology": 100},
-                "allocation_asset_class": {"equity": 100}
-            },
-            "INFY": {
-                "name": "Infosys Ltd.",
-                "type": "stock",
-                "current_price": 1650.00,
-                "allocation_regions": {"india": 100},
-                "allocation_sectors": {"technology": 100},
-                "allocation_asset_class": {"equity": 100}
-            },
-            "HDFCBANK": {
-                "name": "HDFC Bank Ltd.",
-                "type": "stock",
-                "current_price": 1680.00,
-                "allocation_regions": {"india": 100},
-                "allocation_sectors": {"financials": 100},
-                "allocation_asset_class": {"equity": 100}
-            },
-            "ICICIBANK": {
-                "name": "ICICI Bank Ltd.",
-                "type": "stock",
-                "current_price": 1150.00,
-                "allocation_regions": {"india": 100},
-                "allocation_sectors": {"financials": 100},
-                "allocation_asset_class": {"equity": 100}
-            },
-            "BHARTIARTL": {
-                "name": "Bharti Airtel Ltd.",
-                "type": "stock",
-                "current_price": 1180.00,
-                "allocation_regions": {"india": 100},
-                "allocation_sectors": {"communication": 100},
-                "allocation_asset_class": {"equity": 100}
-            },
-        }
-
-        # Check and add missing instruments
-        for symbol, info in missing_instruments.items():
-            existing = db.instruments.find_by_symbol(symbol)
-            if not existing:
-                try:
-                    from src.schemas import InstrumentCreate
-
-                    instrument_data = InstrumentCreate(
-                        symbol=symbol,
-                        name=info["name"],
-                        instrument_type=info["type"],
-                        current_price=Decimal(str(info["current_price"])),
-                        allocation_regions=info["allocation_regions"],
-                        allocation_sectors=info["allocation_sectors"],
-                        allocation_asset_class=info["allocation_asset_class"]
-                    )
-                    db.instruments.create_instrument(instrument_data)
-                    logger.info(f"Added missing instrument: {symbol}")
-                except Exception as e:
-                    logger.warning(f"Could not add instrument {symbol}: {e}")
 
         # Create accounts with test data
         accounts_data = [
@@ -1238,7 +1531,7 @@ async def populate_test_data(clerk_user_id: str = Depends(get_current_user_id)):
                 "cash": 5000.00,
                 "positions": [
                     ("NIFTYBEES", 150),   # Nifty 50 ETF
-                    ("UTINIFTY", 100),    # Nifty 50 Index Fund
+                    ("MF120716", 100),    # UTI Nifty 50 Index Fund
                     ("LIQUIDBEES", 200),  # Liquid ETF (fixed income)
                     ("JUNIORBEES", 75),   # Nifty Next 50 ETF
                     ("BANKBEES", 50),     # Bank Nifty ETF
@@ -1253,7 +1546,7 @@ async def populate_test_data(clerk_user_id: str = Depends(get_current_user_id)):
                     ("ITBEES", 60),       # IT sector ETF
                     ("GOLDBEES", 40),     # Gold ETF
                     ("SILVERBEES", 25),   # Silver ETF
-                    ("ICICICORP", 30),    # Corporate Bond Fund
+                    ("MF120692", 30),     # ICICI Prudential Corporate Bond Fund
                     ("LIQUIDBEES", 45),   # Liquid ETF
                 ]
             },
@@ -1290,6 +1583,10 @@ async def populate_test_data(clerk_user_id: str = Depends(get_current_user_id)):
                     logger.warning(f"Could not add position {symbol}: {e}")
 
             created_accounts.append(account_id)
+
+        # Nobody may have held these before, so their prices can be old or missing
+        held = sorted({symbol for account in accounts_data for symbol, _ in account["positions"]})
+        _request_prices([r["symbol"] for r in db.instruments.visible(clerk_user_id, held) if _needs_price(r)])
 
         # Get all accounts with their positions for summary
         all_accounts = []

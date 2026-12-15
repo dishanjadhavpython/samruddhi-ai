@@ -10,14 +10,16 @@ const dotClass: Record<FreshnessTone, string> = {
   bad: "bg-bad",
 };
 
-/** "25 Sep, 3:30 pm IST · Yahoo Finance, delayed", with the full explanation on hover. */
+/** "25 Sep, 3:30 pm IST from Yahoo Finance, delayed", on two lines where there's no room for one. */
 export function PriceStamp({ instrument, className = "" }: { instrument: PriceFields | null | undefined; className?: string }) {
   const f = freshnessOf(instrument);
   return (
-    <span className={`flex items-center gap-1.5 text-[11.5px] leading-4 text-muted ${className}`} title={f.detail}>
-      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass[f.tone]}`} aria-hidden />
-      <span className={f.tone === "warn" || f.tone === "bad" ? "text-ink-2" : undefined}>{f.label}</span>
-      {f.source && <span className="hidden sm:inline">· {f.source}</span>}
+    <span className={`flex flex-wrap items-center gap-x-1 text-[11.5px] leading-4 text-muted ${className}`} title={f.detail}>
+      <span className={`inline-flex items-center gap-1.5 whitespace-nowrap ${f.tone === "warn" || f.tone === "bad" ? "text-ink-2" : ""}`}>
+        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass[f.tone]}`} aria-hidden />
+        {f.label}
+      </span>
+      {f.source && <span className="whitespace-nowrap">from {f.source}</span>}
     </span>
   );
 }

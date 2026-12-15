@@ -20,11 +20,9 @@ def test_tagger_lambda():
     db = Database()
     lambda_client = boto3.client('lambda')
     
-    # Test instruments that need tagging
+    # Only holdings marked pending are saved; run test_simple.py for how well it classifies
     test_instruments = [
-        {"symbol": "ARKK", "name": "ARK Innovation ETF"},
-        {"symbol": "SOFI", "name": "SoFi Technologies Inc"},
-        {"symbol": "TSLA", "name": "Tesla Inc"}
+        {"symbol": "ITBEES", "name": "Nippon India ETF Nifty IT", "instrument_type": "etf"},
     ]
     
     print("Testing Tagger Lambda")

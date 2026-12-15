@@ -1,11 +1,12 @@
 import type { IChartApi, ISeriesApi, MouseEventParams, SeriesType, Time } from "lightweight-charts";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { formatCurrency } from "../lib/currency";
 import { useApi } from "../lib/http";
 import { formatMarketDate } from "../lib/market";
 import { Segmented, Skeleton } from "./ui";
 
-// Daily price chart for one holding (plan section 9, Phase 5): candles for
-// exchange prices, a line for NAV funds. lightweight-charts is Apache-2.0 and
+// Daily price chart for one instrument (plan section 9, Phase 5): candles for
+// exchange prices, a line for NAVs and for the values people enter themselves. lightweight-charts is Apache-2.0 and
 // asks for visible TradingView attribution, which its logo on the chart gives.
 
 export type BarRange = "6m" | "1y" | "3y" | "max";
@@ -73,16 +74,27 @@ function seriesOptions(kind: BarsResponse["kind"]) {
     : { color: c.line, lineWidth: 2 as const };
 }
 
-const inr = (value: number | undefined) =>
-  value === undefined ? "—" : `₹${value.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+/** What the series is, from where its rows came from */
+function wording(data: BarsResponse) {
+  if (data.source === "AMFI")
+    return { heading: "Daily NAV", one: "NAV", note: "Mutual funds have one price a day, the NAV, so this is a line rather than candles. " };
+  if (data.source === "Your own valuations") return { heading: "Your valuations", one: "Value", note: "Each point is a value you entered. " };
+  return {
+    heading: "Daily price",
+    one: "Close",
+    note: data.kind === "ohlc" ? "One candle per trading day. Hollow candles closed above their open, filled ones below. " : "One closing price per trading day. ",
+  };
+}
 
-function Readout({ bar, previous, kind }: { bar: Bar | null; previous: Bar | null; kind: BarsResponse["kind"] }) {
+type MoneyFormat = (value: number | undefined) => string;
+
+function Readout({ bar, previous, kind, one, money }: { bar: Bar | null; previous: Bar | null; kind: BarsResponse["kind"]; one: string; money: MoneyFormat }) {
   if (!bar) return null;
   const change = previous ? bar.close / previous.close - 1 : null;
   const cells: [string, string][] =
     kind === "ohlc"
-      ? [["Open", inr(bar.open)], ["High", inr(bar.high)], ["Low", inr(bar.low)], ["Close", inr(bar.close)]]
-      : [["NAV", inr(bar.close)]];
+      ? [["Open", money(bar.open)], ["High", money(bar.high)], ["Low", money(bar.low)], ["Close", money(bar.close)]]
+      : [[one, money(bar.close)]];
   return (
     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-[12.5px]">
       <span className="font-medium text-ink">{formatMarketDate(bar.time, true)}</span>
@@ -104,8 +116,8 @@ function Readout({ bar, previous, kind }: { bar: Bar | null; previous: Bar | nul
   );
 }
 
-/** Loads a holding's daily bars and draws them. */
-export function PriceChart({ symbol }: { symbol: string }) {
+/** Loads an instrument's daily bars, in rupees, and draws them. `label` is what to call it. */
+export function PriceChart({ symbol, label }: { symbol: string; label: string }) {
   const api = useApi();
   const [range, setRange] = useState<BarRange>("1y");
   const [data, setData] = useState<BarsResponse | null>(null);
@@ -122,21 +134,26 @@ export function PriceChart({ symbol }: { symbol: string }) {
     };
   }, [api, symbol, range]);
 
-  return <PriceChartView symbol={symbol} data={data} error={error} range={range} onRangeChange={setRange} />;
+  return <PriceChartView label={label} data={data} error={error} range={range} onRangeChange={setRange} />;
 }
 
 interface PriceChartViewProps {
-  symbol: string;
+  label: string;
   data: BarsResponse | null;
-  error: string | null;
-  range: BarRange;
-  onRangeChange: (range: BarRange) => void;
+  error?: string | null;
+  range?: BarRange;
+  /** Without it the chart shows only the bars it was given */
+  onRangeChange?: (range: BarRange) => void;
+  /** What the bars are in */
+  currency?: string;
 }
 
 /** The chart itself: presentation only, so it renders from fixtures too. */
-export function PriceChartView({ symbol, data, error, range, onRangeChange }: PriceChartViewProps) {
+export function PriceChartView({ label, data, error = null, range = "1y", onRangeChange, currency = "INR" }: PriceChartViewProps) {
   const [hovered, setHovered] = useState<number | null>(null);
   const container = useRef<HTMLDivElement>(null);
+  const money = useCallback<MoneyFormat>((value) => (value === undefined ? "—" : formatCurrency(value, currency)), [currency]);
+  const words = data ? wording(data) : null;
 
   const bars = useMemo<Bar[]>(() => {
     if (!data) return [];
@@ -162,7 +179,7 @@ export function PriceChartView({ symbol, data, error, range, onRangeChange }: Pr
       chart = createChart(element, {
         ...chartOptions(),
         autoSize: true,
-        localization: { locale: "en-IN", priceFormatter: (p: number) => inr(p) },
+        localization: { locale: "en-IN", priceFormatter: (p: number) => money(p) },
         handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
         handleScale: { mouseWheel: false, pinch: true, axisPressedMouseMove: false, axisDoubleClickReset: true },
       });
@@ -193,7 +210,7 @@ export function PriceChartView({ symbol, data, error, range, onRangeChange }: Pr
       chart?.remove();
       setHovered(null);
     };
-  }, [data, bars]);
+  }, [data, bars, money]);
 
   const shown = hovered ?? bars.length - 1;
   const lastTen = bars.slice(-10).reverse();
@@ -201,36 +218,34 @@ export function PriceChartView({ symbol, data, error, range, onRangeChange }: Pr
   return (
     <div className="min-w-0">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <p className="text-[12.5px] font-medium text-muted">{data?.kind === "close" ? "Daily NAV" : "Daily price"}</p>
-        <Segmented value={range} onChange={onRangeChange} items={RANGES} size="sm" ariaLabel="Chart range" layoutId={`bars-${symbol}`} />
+        <p className="text-[12.5px] font-medium text-muted">{words?.heading ?? "Daily price"}</p>
+        {onRangeChange && <Segmented value={range} onChange={onRangeChange} items={RANGES} size="sm" ariaLabel="Chart range" />}
       </div>
       {error ? (
         <p className="text-[13px] text-muted">{error}</p>
       ) : !data ? (
         <Skeleton className="h-[260px]" />
       ) : bars.length === 0 ? (
-        <p className="text-[13px] text-muted">No daily prices for {symbol} yet.</p>
+        <p className="text-[13px] text-muted">No daily prices for {label} yet.</p>
       ) : (
         <>
-          <Readout bar={bars[shown] ?? null} previous={bars[shown - 1] ?? null} kind={data.kind} />
+          <Readout bar={bars[shown] ?? null} previous={bars[shown - 1] ?? null} kind={data.kind} one={words!.one} money={money} />
           <div
             ref={container}
             className="mt-2 h-[260px] w-full"
             role="img"
-            aria-label={`${symbol} daily ${data.kind === "ohlc" ? "prices" : "NAVs"} from ${formatMarketDate(bars[0].time)} to ${formatMarketDate(bars[bars.length - 1].time)}; last ${inr(bars[bars.length - 1].close)}.`}
+            aria-label={`${label}, ${words!.heading.toLowerCase()} from ${formatMarketDate(bars[0].time)} to ${formatMarketDate(bars[bars.length - 1].time)}; last ${money(bars[bars.length - 1].close)}.`}
           />
           <p className="mt-2 text-[12px] leading-5 text-muted">
-            {data.kind === "ohlc"
-              ? "One candle per trading day. Hollow candles closed above their open, filled ones below. "
-              : "Mutual funds have one price a day, the NAV, so this is a line rather than candles. "}
-            From {data.source}, to {formatMarketDate(data.as_of)}. Chart by{" "}
+            {words!.note}
+            {data.source !== "Your own valuations" && `From ${data.source}, to ${formatMarketDate(data.as_of)}. `}Chart by{" "}
             <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noreferrer" className="underline underline-offset-2">
               TradingView Lightweight Charts
             </a>
             .
           </p>
           <details className="mt-2 text-[12.5px]">
-            <summary className="cursor-pointer text-muted hover:text-ink">Last 10 sessions as a table</summary>
+            <summary className="cursor-pointer text-muted hover:text-ink">Latest {lastTen.length} as a table</summary>
             <table className="mt-2 w-full max-w-[520px] text-left">
               <thead className="text-muted">
                 <tr>
@@ -242,7 +257,7 @@ export function PriceChartView({ symbol, data, error, range, onRangeChange }: Pr
                       <th className="py-1 pr-3 text-right font-medium">Low</th>
                     </>
                   )}
-                  <th className="py-1 text-right font-medium">{data.kind === "ohlc" ? "Close" : "NAV"}</th>
+                  <th className="py-1 text-right font-medium">{words!.one}</th>
                 </tr>
               </thead>
               <tbody className="tabular text-ink-2">
@@ -251,12 +266,12 @@ export function PriceChartView({ symbol, data, error, range, onRangeChange }: Pr
                     <td className="py-1 pr-3">{formatMarketDate(b.time)}</td>
                     {data.kind === "ohlc" && (
                       <>
-                        <td className="py-1 pr-3 text-right">{inr(b.open)}</td>
-                        <td className="py-1 pr-3 text-right">{inr(b.high)}</td>
-                        <td className="py-1 pr-3 text-right">{inr(b.low)}</td>
+                        <td className="py-1 pr-3 text-right">{money(b.open)}</td>
+                        <td className="py-1 pr-3 text-right">{money(b.high)}</td>
+                        <td className="py-1 pr-3 text-right">{money(b.low)}</td>
                       </>
                     )}
-                    <td className="py-1 text-right">{inr(b.close)}</td>
+                    <td className="py-1 text-right">{money(b.close)}</td>
                   </tr>
                 ))}
               </tbody>

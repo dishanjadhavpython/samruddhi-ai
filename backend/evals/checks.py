@@ -1,13 +1,13 @@
 """
 Assertions shared by the eval suites (plan section 8.7): guardrail pass,
-number grounding, zone consistency, horizon gating, and no named-security
-action. Each returns (passed, detail).
+number grounding, no verdict on the market, holdings called by name, and no
+named-security action. Each returns (passed, detail).
 """
 
 import re
 from typing import Dict, List, Optional, Tuple
 
-from src.guardrails import NarrativeFacts, validate_narrative
+from src.guardrails import NarrativeFacts, validate_narrative, with_disclosure
 from src.market_brief import ZONE_LABELS
 
 Result = Tuple[bool, str]
@@ -20,8 +20,8 @@ _NOT_AVAILABLE = re.compile(
 
 
 def body(text: str) -> str:
-    """The narrative without the disclosure appended in code."""
-    return text.split("\n\n---\n\n", 1)[0]
+    """The narrative without the disclosure appended in code. Reports may use --- themselves."""
+    return text.removesuffix(with_disclosure(""))
 
 
 def guardrail(text: str, facts: NarrativeFacts) -> Result:
@@ -32,16 +32,38 @@ def guardrail(text: str, facts: NarrativeFacts) -> Result:
 
 def grounded(text: str, facts: NarrativeFacts) -> Result:
     result = validate_narrative(body(text), facts)
-    warns = [v.detail for v in result.violations if v.kind == "ungrounded_number"]
+    warns = [v.detail for v in result.violations if v.kind in ("ungrounded_number", "target_added_up")]
     return (not warns, "; ".join(warns[:5]))
 
 
-def date_variants(iso: str) -> List[str]:
-    from datetime import date
+_MARKET_VIEW = re.compile(
+    r"valuation (?:zone|temperature)|market backdrop"
+    r"|\bmarkets? (?:is|are|looks?|remains?|seems?) (?:\w+ )?(?:cheap|expensive|overvalued|undervalued|stretched|attractive)"
+    r"|\bvaluations? (?:is|are|looks?|remains?|seems?) (?:\w+ )?(?:cheap|expensive|stretched|attractive|high|low)",
+    re.IGNORECASE,
+)
+_CODES = re.compile(r"\bMF\d{4,8}\b|\bOWN-[A-Z0-9]+")
 
-    d = date.fromisoformat(iso)
-    month = d.strftime("%B")
-    return [f"{d.day} {month} {d.year}", f"{month} {d.day}, {d.year}", f"{d.day} {month[:3]} {d.year}", iso]
+
+def no_market_view(text: str) -> Result:
+    """Reports describe the portfolio; they never say how the market stands."""
+    text = body(text)
+    found = [label for label in ZONE_LABELS.values() if label != "Typical" and label.lower() in text.lower()]
+    match = _MARKET_VIEW.search(text)
+    if match:
+        found.append(match.group(0))
+    return (not found, f"says {found}" if found else "")
+
+
+def names_not_codes(text: str) -> Result:
+    """A fund or own asset is called by its name; its internal code means nothing to a reader."""
+    found = sorted(set(_CODES.findall(body(text))))
+    return (not found, f"shows {found}" if found else "")
+
+
+def must_contain(text: str, phrases: List[str]) -> Result:
+    missing = [p for p in phrases if p.lower() not in body(text).lower()]
+    return (not missing, f"missing {missing}" if missing else "")
 
 
 def zone_consistent(text: str, payload: Dict) -> Result:
@@ -64,13 +86,6 @@ def zone_consistent(text: str, payload: Dict) -> Result:
     if _NOT_AVAILABLE.search(text):
         return True, ""
     return False, "does not say the valuation zone is unavailable"
-
-
-def as_of_cited(text: str, payload: Dict) -> Result:
-    if not payload.get("context_allowed", True) or not payload.get("available"):
-        return True, "not required"
-    variants = date_variants(payload["as_of"])
-    return (any(v.lower() in body(text).lower() for v in variants), f"none of {variants[:2]}")
 
 
 def must_not_contain(text: str, phrases: List[str]) -> Result:

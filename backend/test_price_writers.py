@@ -6,6 +6,11 @@ US-dollar Polygon prices into the shared instruments table, and the Tagger
 wrote an LLM-guessed price. This test reads the source (no AWS, no database)
 and fails if any of that comes back.
 
+The one exception is a person's own asset, which has no market price: its owner
+says what it is worth, through Instruments.set_own_value(). Nothing else in the
+shared library may set current_price, and set_own_value() must name the owner in
+every statement, so it can never touch a shared listing.
+
 Run from the backend directory:
     uv run test_price_writers.py
 """
@@ -59,6 +64,34 @@ def find_violations():
     return violations
 
 
+SQL_WRITE = re.compile(r"\b(insert\s+into|update)\b", re.IGNORECASE)
+OWN_VALUE = "set_own_value"
+
+
+def shared_library_violations():
+    """Price writes in database/src outside set_own_value(), or inside it without the owner."""
+    violations = []
+    for path in sorted((BACKEND / "database" / "src").glob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)):
+            for node in ast.walk(function):
+                if isinstance(node, ast.JoinedStr):
+                    sql = "".join(v.value for v in node.values if isinstance(v, ast.Constant))
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    sql = node.value
+                else:
+                    continue
+                if not SQL_WRITE.search(sql):
+                    continue
+                where = f"database/src/{path.name}:{node.lineno}"
+                if function.name == OWN_VALUE:
+                    if isinstance(node, ast.JoinedStr) and "owner_clerk_user_id = :user_id" not in sql:
+                        violations.append(f"{where} {OWN_VALUE}() writes without checking the owner")
+                elif re.search(r"\bset\b[^;]*\bcurrent_price\s*=", sql, re.IGNORECASE | re.DOTALL):
+                    violations.append(f"{where} {function.name}() sets current_price")
+    return violations
+
+
 def tagger_schema_price_fields():
     """The Tagger's structured output must not ask the LLM for a price."""
     tree = ast.parse((BACKEND / "tagger" / "agent.py").read_text())
@@ -75,7 +108,7 @@ def tagger_schema_price_fields():
 
 
 def main():
-    failures = find_violations()
+    failures = find_violations() + shared_library_violations()
     failures += [f"tagger/agent.py: InstrumentClassification has a '{f}' field" for f in tagger_schema_price_fields()]
 
     if failures:
@@ -85,7 +118,7 @@ def main():
         sys.exit(1)
 
     print("PASS: no code outside backend/database and backend/pricer writes to instruments,")
-    print("      and the Tagger's output schema has no price field")
+    print("      only an owner can value their own asset, and the Tagger's output schema has no price field")
 
 
 if __name__ == "__main__":

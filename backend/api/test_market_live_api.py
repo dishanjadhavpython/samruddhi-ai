@@ -1,5 +1,5 @@
 """
-Tests for the Phase 5 endpoints: GET /api/market/snapshot (DynamoDB only) and
+Tests for the price endpoints: GET /api/market/snapshot (DynamoDB only) and
 GET /api/instruments/{symbol}/bars (daily bars for the holding chart).
 
 Runs the FastAPI app in-process with sign-in replaced by a fixed test user.
@@ -44,12 +44,10 @@ def offline() -> None:
     real_db, real_resource = main.db, market_live._resource
     main.db, market_live._resource = NoAurora(), fake_store()
     try:
-        r = client.get("/api/market/snapshot", params={"symbols": "niftybees,UNKNOWN", "intraday": "NIFTY50"})
+        r = client.get("/api/market/snapshot", params={"symbols": "niftybees,UNKNOWN"})
         body = r.json()
         check("snapshot answers without Aurora", r.status_code == 200, r.text)
-        check("snapshot has the index, the held symbol and today's points",
-              set(body["indices"]) == {"NIFTY50"} and set(body["quotes"]) == {"NIFTYBEES"}
-              and body["intraday"]["NIFTY50"]["date"] == "2026-09-28", body)
+        check("snapshot has only the symbols asked for", set(body["quotes"]) == {"NIFTYBEES"} and "indices" not in body, body)
         check("snapshot says 15 min delayed and where from",
               body["delay_minutes"] == 15 and body["source_label"] == "Yahoo Finance (demo data)"
               and "15 minutes" in body["disclaimer"], body)
@@ -58,12 +56,10 @@ def offline() -> None:
               dict(r.headers))
         check("session and update window are included", {"state", "next_open"} <= set(body["session"]) and "active" in body["updates"], body)
 
-        r = client.get("/api/market/snapshot", params={"symbols": ",".join(f"S{i}" for i in range(51))})
-        check("more than 50 symbols is refused", r.status_code == 400, r.text)
+        r = client.get("/api/market/snapshot", params={"symbols": ",".join(f"S{i}" for i in range(100))})
+        check("more than 99 symbols is refused", r.status_code == 400, r.text)
         r = client.get("/api/market/snapshot", params={"symbols": "NIFTYBEES;DROP"})
         check("a malformed symbol is refused", r.status_code == 400, r.text)
-        r = client.get("/api/market/snapshot", params={"intraday": "NIFTYBEES"})
-        check("intraday points are for indices only", r.status_code == 400, r.text)
 
         class Broken:
             def batch_get_item(self, **kwargs):
@@ -77,18 +73,15 @@ def offline() -> None:
 
 
 def live() -> None:
-    r = client.get("/api/market/snapshot", params={"symbols": "NIFTYBEES,GOLDBEES", "intraday": "NIFTY50"})
+    r = client.get("/api/market/snapshot", params={"symbols": "NIFTYBEES,GOLDBEES"})
     body = r.json()
     check("live snapshot reads the real tables", r.status_code == 200 and body["available"], r.text[:300])
-    nifty = body["indices"].get("NIFTY50", {})
-    points = body["intraday"].get("NIFTY50", {}).get("points", [])
-    print(f"    Nifty 50 {nifty.get('price')} as of {nifty.get('as_of')}; {len(points)} intraday points; "
-          f"quotes {sorted(body['quotes'])}; server {r.headers.get('server-timing')}")
+    print(f"    quotes {sorted(body['quotes'])}; server {r.headers.get('server-timing')}")
 
     r = client.get("/api/instruments/NIFTYBEES/bars", params={"range": "6m"})
     body = r.json()
     check("an ETF has OHLC bars", r.status_code == 200 and body["kind"] == "ohlc" and len(body["rows"]) > 100, r.text[:300])
-    r = client.get("/api/instruments/HDFCLIQF/bars", params={"range": "6m"})
+    r = client.get("/api/instruments/MF119091/bars", params={"range": "6m"})
     body = r.json()
     check("a NAV fund has closes only", r.status_code == 200 and body["kind"] == "close" and body["fields"] == ["d", "c"], r.text[:300])
     r = client.get("/api/instruments/NIFTYBEES/bars", params={"range": "2d"})

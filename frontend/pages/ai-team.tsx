@@ -18,7 +18,7 @@ type View = "live" | "runs" | "team";
 const NODE_INFO: Partial<Record<FlowNodeId, { title: string; body: string }>> = {
   trigger: { title: "Trigger", body: "A run starts when you press Run analysis. Price refreshes update prices only; they never start a run." },
   queue: { title: "Job queue", body: "Requests wait in an SQS queue so a burst of runs never overloads the agents. The Planner picks jobs up one at a time." },
-  knowledge: { title: "Knowledge base", body: "Market research the Researcher has filed, stored as embeddings in S3 Vectors. The Reporter searches it for context on your holdings." },
+  knowledge: { title: "Knowledge base", body: "Dated notes the Researcher has filed, stored as embeddings in S3 Vectors. The Reporter searches them for news on your holdings, and leaves the section out when there is none." },
   results: { title: "Your report", body: "Each specialist writes its output straight to the job's row in Aurora. This page watches those writes to show progress." },
 };
 

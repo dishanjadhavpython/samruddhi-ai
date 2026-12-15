@@ -244,7 +244,7 @@ Navigate to the backend/api directory and package the Lambda:
 uv run package_docker.py
 ```
 
-This creates `api_lambda.zip` with all dependencies. Takes about 1 minute.
+This creates `api_lambda.zip` with all dependencies, downloading Linux wheels with uv (no Docker needed). Takes about 1 minute.
 
 ### 4.3 Deploy Infrastructure
 
@@ -320,15 +320,17 @@ Navigate to the scripts directory and run the deployment:
 ```bash
 # In samruddhi/scripts directory
 
-# Deploy frontend to S3 and invalidate CloudFront cache
-uv run deploy.py
+# Upload frontend/out to the bucket and clear the CloudFront cache
+uv run publish_frontend.py
 ```
 
 This script:
-1. Uploads built files to S3
-2. Sets correct content types
-3. Invalidates CloudFront cache
-4. Takes about 2 minutes
+1. Reads the bucket and site address from `terraform output` in `7_frontend` (it changes no infrastructure)
+2. Uploads the built files with the right content types: pages are served fresh, Next.js's hashed files are cached for a year
+3. Removes files that are no longer in the build
+4. Clears the CloudFront cache, which takes a minute or two to reach every edge
+
+The site calls the API at `/api` on its own address, and CloudFront passes those requests to API Gateway. A small CloudFront Function (`terraform/7_frontend/pages.js`) maps page addresses such as `/analysis` or `/accounts/<id>` to the exported files, so a refresh or a shared link opens the right page.
 
 ## Step 6: Test Production Deployment
 
@@ -611,9 +613,9 @@ Your Samruddhi AI is now live and ready for users! 🎉
 # Local development
 uv run run_local.py
 
-# Deploy frontend
+# Deploy frontend (in frontend, then scripts)
 npm run build
-uv run deploy.py
+uv run publish_frontend.py
 
 # Check costs
 aws ce get-cost-and-usage --time-period Start=2024-01-01,End=2024-01-31 --granularity MONTHLY --metrics "UnblendedCost" --group-by Type=DIMENSION,Key=SERVICE

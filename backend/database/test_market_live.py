@@ -6,11 +6,11 @@ GET /api/market/snapshot. No AWS: a small in-memory stand-in plays DynamoDB.
 """
 
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 
 from src import market_live
-from src.market_live import IST, intraday_items, latest_item, meta_item, read_snapshot, update_window
+from src.market_live import IST, latest_item, meta_item, read_snapshot, update_window
 
 GANDHI_JAYANTI = date(2026, 10, 2)  # a Friday exchange holiday
 
@@ -40,7 +40,7 @@ def test_weekends_and_holidays_are_skipped():
 
 
 def test_latest_item_has_change_as_a_fraction_and_ist_times():
-    item = latest_item("NIFTYBEES", kind="instrument", price=261.0, prev_close=250.0,
+    item = latest_item("NIFTYBEES", price=261.0, prev_close=250.0,
                        as_of=at(28, 14, 35), source="yahoo", updated_at=at(28, 14, 50))
     assert item["change"] == Decimal("11.0") and item["change_pct"] == Decimal("0.044")
     assert item["as_of"] == "2026-09-28T14:35:00+05:30" and item["delay_minutes"] == 15
@@ -48,33 +48,17 @@ def test_latest_item_has_change_as_a_fraction_and_ist_times():
 
 
 def test_first_price_has_no_change():
-    item = latest_item("NEWETF", kind="instrument", price=50.0, prev_close=None,
+    item = latest_item("NEWETF", price=50.0, prev_close=None,
                        as_of=at(28, 14, 35), source="yahoo", updated_at=at(28, 14, 50))
     assert "change" not in item and "change_pct" not in item
 
 
-def test_intraday_items_key_by_ist_day_and_minute_and_expire():
-    (item,) = intraday_items("NIFTY50", [(at(28, 9, 20), 22950.5)])
-    assert item["series"] == "NIFTY50#2026-09-28" and item["minute"] == 9 * 60 + 20
-    assert item["expires_at"] == int((at(28, 9, 20) + timedelta(days=7)).timestamp())
-
-
-class FakeTable:
-    def __init__(self, items):
-        self.items = items
-
-    def query(self, KeyConditionExpression):
-        series = KeyConditionExpression.get_expression()["values"][1]
-        return {"Items": sorted((i for i in self.items if i["series"] == series), key=lambda i: i["minute"])}
-
-
 class FakeDynamo:
-    """batch_get_item over the latest table and query over the intraday table."""
+    """batch_get_item over the latest table."""
 
-    def __init__(self, latest, intraday, unprocessed_once=()):
+    def __init__(self, latest):
         self.latest = {i["symbol"]: i for i in latest}
-        self.intraday = FakeTable(intraday)
-        self.unprocessed = set(unprocessed_once)
+        self.unprocessed = set()
         self.calls = 0
 
     def batch_get_item(self, RequestItems):
@@ -86,32 +70,25 @@ class FakeDynamo:
         unprocessed = {market_live.LATEST_TABLE: {"Keys": [{"symbol": k} for k in later]}} if later else {}
         return {"Responses": {market_live.LATEST_TABLE: found}, "UnprocessedKeys": unprocessed}
 
-    def Table(self, name):
-        assert name == market_live.INTRADAY_TABLE
-        return self.intraday
-
 
 def fake_store():
     now = at(28, 14, 50)
     latest = [
         meta_item([GANDHI_JAYANTI], "yahoo", now),
-        latest_item("NIFTY50", kind="index", name="Nifty 50", price=22812.4, prev_close=23140.5,
+        latest_item("RELIANCE", price=1277.8, prev_close=1290.1,
                     as_of=at(28, 14, 35), source="yahoo", updated_at=now),
-        latest_item("NIFTYBEES", kind="instrument", price=261.0, prev_close=264.1,
+        latest_item("NIFTYBEES", price=261.0, prev_close=264.1,
                     as_of=at(28, 14, 35), source="yahoo", updated_at=now),
     ]
-    intraday = intraday_items("NIFTY50", [(at(28, 9, 20), 23001.0), (at(28, 9, 25), 22990.0)])
-    intraday += intraday_items("NIFTY50", [(at(25, 9, 20), 23100.0)])  # another day's series
-    return FakeDynamo(latest, intraday)
+    return FakeDynamo(latest)
 
 
-def test_snapshot_reads_indices_quotes_and_todays_intraday():
-    body = read_snapshot(["NIFTYBEES", "UNKNOWN"], at(28, 14, 51), ["NIFTY50"], dynamodb=fake_store())
+def test_snapshot_reads_only_the_symbols_asked_for():
+    body = read_snapshot(["NIFTYBEES", "UNKNOWN"], at(28, 14, 51), dynamodb=fake_store())
     assert body["available"] and body["session"]["state"] == "open" and body["updates"]["active"]
     assert body["source_label"] == "Yahoo Finance (demo data)" and body["delay_minutes"] == 15
-    assert set(body["indices"]) == {"NIFTY50"} and set(body["quotes"]) == {"NIFTYBEES"}
+    assert set(body["quotes"]) == {"NIFTYBEES"}
     assert body["quotes"]["NIFTYBEES"]["price"] == 261.0 and isinstance(body["quotes"]["NIFTYBEES"]["price"], float)
-    assert body["intraday"]["NIFTY50"] == {"date": "2026-09-28", "points": [[560, 23001.0], [565, 22990.0]]}
 
 
 def test_snapshot_uses_the_stored_holidays_for_the_session():
@@ -127,8 +104,8 @@ def test_unprocessed_keys_are_retried():
 
 
 def test_empty_table_is_unavailable_but_still_has_a_session():
-    body = read_snapshot(["NIFTYBEES"], at(28, 11), ["NIFTY50"], dynamodb=FakeDynamo([], []))
-    assert not body["available"] and body["session"]["state"] == "open" and body["intraday"] == {}
+    body = read_snapshot(["NIFTYBEES"], at(28, 11), dynamodb=FakeDynamo([]))
+    assert not body["available"] and body["session"]["state"] == "open" and body["quotes"] == {}
 
 
 def main():

@@ -23,7 +23,7 @@ from src import Database
 from src import audit
 
 from templates import ORCHESTRATOR_INSTRUCTIONS
-from agent import create_agent, handle_missing_instruments, load_portfolio_summary
+from agent import classify_pending_instruments, create_agent, load_portfolio_summary
 from observability import observe
 
 logger = logging.getLogger()
@@ -44,8 +44,8 @@ async def run_orchestrator(job_id: str) -> None:
         # Update job status to running
         db.jobs.update_status(job_id, 'running')
         
-        # Handle missing instruments first (non-agent pre-processing)
-        await asyncio.to_thread(handle_missing_instruments, job_id, db)
+        # Classify holdings the market data couldn't settle (no agent involved)
+        await asyncio.to_thread(classify_pending_instruments, job_id, db)
 
         # Prices are not fetched here. backend/pricer is the only writer of
         # instruments.current_price, so every job reads the same NSE prices.
@@ -81,7 +81,7 @@ async def run_orchestrator(job_id: str) -> None:
                 agent=agent,
                 runs=[(task, result)],
                 final=str(result.final_output),
-                sources={"tool_calls": context.calls, "market_payload": context.market_payload},
+                sources={"tool_calls": context.calls},
             )
 
             # Mark job as completed after all agents finish

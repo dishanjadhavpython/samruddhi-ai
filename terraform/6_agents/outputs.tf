@@ -16,6 +16,7 @@ output "lambda_functions" {
     reporter   = aws_lambda_function.reporter.function_name
     charter    = aws_lambda_function.charter.function_name
     retirement = aws_lambda_function.retirement.function_name
+    compliance = aws_lambda_function.compliance.function_name
   }
 }
 
@@ -31,20 +32,19 @@ output "setup_instructions" {
     - Reporter: ${aws_lambda_function.reporter.function_name}
     - Charter: ${aws_lambda_function.charter.function_name}
     - Retirement: ${aws_lambda_function.retirement.function_name}
+    - Compliance: ${aws_lambda_function.compliance.function_name}
     
     SQS Queue: ${aws_sqs_queue.analysis_jobs.name}
     
-    To test the system:
-    1. First, package and deploy each agent's code:
-       cd backend/planner && uv run package_docker.py --deploy
-       cd backend/tagger && uv run package_docker.py --deploy
-       cd backend/reporter && uv run package_docker.py --deploy
-       cd backend/charter && uv run package_docker.py --deploy
-       cd backend/retirement && uv run package_docker.py --deploy
+    To change an agent: run "uv run package_docker.py" in backend/<agent>,
+    then plan and apply here again (the packages are too big to upload directly).
     
-    2. Run the full integration test:
-       cd backend/planner
-       uv run run_full_test.py
+    To test the system:
+    1. Put the queue URL in .env as SQS_QUEUE_URL
+    
+    2. Run the end-to-end check:
+       cd backend/evals
+       uv run e2e_analysis.py
     
     3. Monitor progress in CloudWatch Logs:
        - /aws/lambda/${var.name_prefix}-planner
@@ -52,6 +52,7 @@ output "setup_instructions" {
        - /aws/lambda/${var.name_prefix}-reporter
        - /aws/lambda/${var.name_prefix}-charter
        - /aws/lambda/${var.name_prefix}-retirement
+       - /aws/lambda/${var.name_prefix}-compliance
     
     Bedrock Model: ${var.bedrock_model_id}
     Region: ${var.bedrock_region}

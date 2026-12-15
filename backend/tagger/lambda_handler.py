@@ -11,8 +11,7 @@ from typing import List, Dict, Any
 
 from src import Database
 from src import audit
-from src.schemas import InstrumentCreate
-from agent import tag_instruments, classification_to_db_format
+from agent import allocations, tag_instruments
 from templates import TAGGER_INSTRUCTIONS
 from observability import observe
 
@@ -23,67 +22,26 @@ logger.setLevel(logging.INFO)
 # Initialize database
 db = Database()
 
-async def process_instruments(instruments: List[Dict[str, str]]) -> Dict[str, Any]:
-    """
-    Process and classify instruments asynchronously.
-    
-    Args:
-        instruments: List of instruments to classify
-        
-    Returns:
-        Processing results
-    """
-    # Run the classification
+async def process_instruments(instruments: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Classify instruments and save the allocations of those still waiting for them."""
     logger.info(f"Classifying {len(instruments)} instruments")
-    classifications = await tag_instruments(instruments)
-    
-    # Update database with classifications
-    updated = []
-    errors = []
-    
-    for classification in classifications:
-        try:
-            # Convert to database format
-            db_instrument = classification_to_db_format(classification)
-            
-            # Check if instrument exists
-            existing = db.instruments.find_by_symbol(classification.symbol)
-            
-            if existing:
-                # Update allocations only; the price stays as the pricer wrote it
-                rows = db.instruments.update_classification(db_instrument)
-                logger.info(f"Updated {classification.symbol} in database ({rows} rows)")
-            else:
-                # Create new instrument
-                db.instruments.create_instrument(db_instrument)
-                logger.info(f"Created {classification.symbol} in database")
-            
-            updated.append(classification.symbol)
-            
-        except Exception as e:
-            logger.error(f"Error updating {classification.symbol}: {e}")
-            errors.append({
-                'symbol': classification.symbol,
-                'error': str(e)
-            })
-    
-    # Prepare response (convert Pydantic models to dicts)
-    return {
-        'tagged': len(classifications),
-        'updated': updated,
-        'errors': errors,
-        'classifications': [
-            {
-                'symbol': c.symbol,
-                'name': c.name,
-                'type': c.instrument_type,
-                'asset_class': c.allocation_asset_class.model_dump(),
-                'regions': c.allocation_regions.model_dump(),
-                'sectors': c.allocation_sectors.model_dump()
-            }
-            for c in classifications
-        ]
-    }
+    classified, errors = await tag_instruments(instruments)
+
+    results, updated = [], []
+    for symbol, classification in classified:
+        saved = {
+            'asset_class': allocations(classification.allocation_asset_class),
+            'regions': allocations(classification.allocation_regions),
+            'sectors': allocations(classification.allocation_sectors),
+        }
+        results.append({'symbol': symbol, **saved})
+        # Touches allocations only, and only on a row marked pending
+        if db.instruments.classify(symbol, **saved):
+            updated.append(symbol)
+        else:
+            logger.info(f"{symbol} isn't waiting for a classification, so nothing was saved")
+
+    return {'tagged': len(results), 'updated': updated, 'errors': errors, 'classifications': results}
 
 def lambda_handler(event, context):
     """
@@ -92,7 +50,7 @@ def lambda_handler(event, context):
     Expected event format:
     {
         "instruments": [
-            {"symbol": "VTI", "name": "Vanguard Total Stock Market ETF"},
+            {"symbol": "ITBEES", "name": "Nippon India ETF Nifty IT", "instrument_type": "etf", "category": null},
             ...
         ]
     }

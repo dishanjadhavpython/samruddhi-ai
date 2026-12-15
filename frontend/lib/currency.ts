@@ -42,3 +42,19 @@ export function formatIndianNumberInput(value: string): string {
   parts[0] = parts[0].replace(/(\d)(?=(\d\d)+(\d)(?!\d))/g, '$1,');
   return parts.slice(0, 2).join('.');
 }
+
+/** An amount in any currency, e.g. $333.94 or £12.40 */
+export function formatCurrency(value: number, currency: string, decimals = 2): string {
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency,
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  }).format(value);
+}
+
+/** "$" for USD, "A$" for AUD: the symbol alone, for input prefixes */
+export function currencySymbol(currency: string): string {
+  const parts = new Intl.NumberFormat('en-IN', { style: 'currency', currency }).formatToParts(0);
+  return parts.find((p) => p.type === 'currency')?.value ?? currency;
+}

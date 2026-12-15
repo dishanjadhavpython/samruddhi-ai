@@ -26,11 +26,10 @@ from src import Database
 from src import audit
 from src.compliance import checked_narrative
 from src.guardrails import with_disclosure
-from src.market_brief import add_facts
 from src.scores import score
 
-from templates import REPORTER_INSTRUCTIONS
-from agent import KB_INDEX, add_source_facts, create_agent, collect_report_facts, format_citations, ReporterContext
+from templates import reporter_instructions
+from agent import KB_INDEX, add_source_facts, create_agent, collect_report_facts, format_citations, own_values_note, ReporterContext
 from observability import observe
 
 logger = logging.getLogger()
@@ -42,21 +41,6 @@ JUDGE_FALLBACK = (
     "so it isn't shown. The figures and charts computed from your holdings are "
     "unaffected. Run the analysis again to get a new written summary."
 )
-
-
-def market_summary(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """What the report was told about the market, for the saved payload."""
-    if not payload:
-        return None
-    valuation = payload.get("valuation") or {}
-    return {
-        "available": payload.get("available"),
-        "context_allowed": payload.get("context_allowed"),
-        "reason": payload.get("reason"),
-        "as_of": payload.get("as_of"),
-        "method_version": payload.get("method_version"),
-        "zone_label": valuation.get("zone_label") if valuation.get("available") else None,
-    }
 
 
 def price_sources(portfolio_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -85,7 +69,6 @@ async def write_report(
     job_id: str,
     portfolio_data: Dict[str, Any],
     user_data: Dict[str, Any],
-    market_payload: Optional[Dict[str, Any]] = None,
     tools_override=None,
 ) -> Dict[str, Any]:
     """Write one report and run every check on it. Nothing is saved here.
@@ -93,11 +76,15 @@ async def write_report(
     The Lambda saves the result; backend/evals calls this directly, with
     tools_override standing in for the knowledge-base search.
     """
-    model, tools, task, context = create_agent(job_id, portfolio_data, user_data, None, market_payload)
+    model, tools, task, context = create_agent(
+        job_id, portfolio_data, user_data, research=True if tools_override else None
+    )
+    tools = tools_override or tools
+    instructions = reporter_instructions(research=bool(tools))
 
     with trace("Reporter Agent"):
         agent = Agent[ReporterContext](  # Specify the context type
-            name="Report Writer", instructions=REPORTER_INSTRUCTIONS, model=model, tools=tools_override or tools
+            name="Report Writer", instructions=instructions, model=model, tools=tools
         )
 
         result = await Runner.run(
@@ -119,7 +106,6 @@ async def write_report(
         # Regex guardrail, then the Compliance Checker agent: one rewrite with
         # feedback, otherwise a safe fallback. The disclosure is added in code.
         facts = collect_report_facts(portfolio_data, user_data)
-        add_facts(facts, market_payload)
         add_source_facts(facts, context.citations)
         response, checks = await checked_narrative(draft, facts, "report")
         if checks["outcome"] == "fallback":
@@ -129,14 +115,17 @@ async def write_report(
         judge = {"status": "not_run", "passed": True}
         checked_text = response  # what the judge saw
         if checks["outcome"] == "passed":
-            # The judge needs the research the analyst read, or cited figures look invented
-            judge_task = f"{task}\n\nResearch notes returned by get_market_insights:\n{format_citations(context.citations)}"
-            judge = await evaluate(REPORTER_INSTRUCTIONS, judge_task, response)
+            judge_task = task
+            if tools:  # the judge needs the research the analyst read, or cited figures look invented
+                judge_task += f"\n\nResearch notes returned by get_market_insights:\n{format_citations(context.citations)}"
+            judge = await evaluate(instructions, judge_task, response)
             if judge["score"] is not None:
                 score("judge", judge["score"] / 100, comment=judge["feedback"], data_type="NUMERIC")
             if not judge["passed"]:
                 logger.error(f"Reporter: judge withheld the report: {judge}")
                 response = JUDGE_FALLBACK
+            else:
+                response += own_values_note(portfolio_data)
 
     return {
         "content": with_disclosure(response),
@@ -157,11 +146,10 @@ async def run_reporter_agent(
     user_data: Dict[str, Any],
     db=None,
     observability=None,
-    market_payload: Optional[Dict[str, Any]] = None,
     clerk_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Write the report, log it to the audit trail and save it on the job."""
-    report = await write_report(job_id, portfolio_data, user_data, market_payload)
+    report = await write_report(job_id, portfolio_data, user_data)
     checks, judge, context = report["checks"], report["judge"], report["context"]
 
     audit_result = audit.log_run(
@@ -175,7 +163,6 @@ async def run_reporter_agent(
         final=report["content"],
         sources={
             "prices": price_sources(portfolio_data),
-            "market_payload": market_payload,
             "kb_index": KB_INDEX,
             "kb_status": context.kb_status,
             "citations": context.citations,
@@ -189,7 +176,6 @@ async def run_reporter_agent(
         "agent": "reporter",
         "kb_status": context.kb_status,
         "citations": [{k: v for k, v in c.items() if k != "excerpt"} for c in context.citations],
-        "market": market_summary(market_payload),
         "guardrail": checks["guardrail"],
         "compliance": checks["compliance"],
         "checks": {"attempts": checks["attempts"], "outcome": checks["outcome"]},
@@ -273,16 +259,9 @@ def lambda_handler(event, context):
                     "target_retirement_income": float((user or {}).get("target_retirement_income") or 80000),
                 }
 
-            # Written by the Planner's invoke_market_context tool
-            market_payload = job.get("market_payload")
-            if isinstance(market_payload, str):
-                market_payload = json.loads(market_payload)
-
             # Run the agent
             result = asyncio.run(
-                run_reporter_agent(
-                    job_id, portfolio_data, user_data, db, observability, market_payload, clerk_user_id
-                )
+                run_reporter_agent(job_id, portfolio_data, user_data, db, observability, clerk_user_id)
             )
 
             logger.info(f"Reporter completed for job {job_id}")

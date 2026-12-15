@@ -37,8 +37,7 @@ data "terraform_remote_state" "agents" {
 
 locals {
   # Phase 5 tables, created by terraform/10_market under the same prefix
-  market_latest_table   = "${var.name_prefix}-market-latest"
-  market_intraday_table = "${var.name_prefix}-market-intraday"
+  market_latest_table = "${var.name_prefix}-market-latest"
 
   name_prefix = var.name_prefix
 
@@ -170,7 +169,7 @@ resource "aws_iam_role_policy" "api_lambda_sqs" {
   })
 }
 
-# Policy for reading delayed prices (GET /api/market/snapshot; tables in terraform/10_market)
+# Policy for reading delayed prices (GET /api/market/snapshot; table in terraform/9_pricer)
 resource "aws_iam_role_policy" "api_lambda_market_live" {
   name = "${local.name_prefix}-api-lambda-market-live"
   role = aws_iam_role.api_lambda_role.id
@@ -182,19 +181,15 @@ resource "aws_iam_role_policy" "api_lambda_market_live" {
         Effect = "Allow"
         Action = [
           "dynamodb:GetItem",
-          "dynamodb:BatchGetItem",
-          "dynamodb:Query"
+          "dynamodb:BatchGetItem"
         ]
-        Resource = [
-          "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/${local.market_latest_table}",
-          "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/${local.market_intraday_table}"
-        ]
+        Resource = "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/${local.market_latest_table}"
       }
     ]
   })
 }
 
-# Policy for Lambda invoke (for testing agents directly)
+# Policy for Lambda invoke (the pricer when something is added; agents for testing)
 resource "aws_iam_role_policy" "api_lambda_invoke" {
   name = "${local.name_prefix}-api-lambda-invoke"
   role = aws_iam_role.api_lambda_role.id
@@ -210,7 +205,8 @@ resource "aws_iam_role_policy" "api_lambda_invoke" {
           "arn:aws:lambda:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:function:${var.name_prefix}-tagger",
           "arn:aws:lambda:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:function:${var.name_prefix}-reporter",
           "arn:aws:lambda:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:function:${var.name_prefix}-charter",
-          "arn:aws:lambda:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:function:${var.name_prefix}-retirement"
+          "arn:aws:lambda:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:function:${var.name_prefix}-retirement",
+          "arn:aws:lambda:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:function:${var.name_prefix}-pricer"
         ]
       }
     ]
@@ -241,9 +237,9 @@ resource "aws_lambda_function" "api" {
       # SQS configuration from Part 6
       SQS_QUEUE_URL = data.terraform_remote_state.agents.outputs.sqs_queue_url
 
-      # Delayed prices (Phase 5, terraform/10_market)
-      MARKET_LATEST_TABLE   = local.market_latest_table
-      MARKET_INTRADAY_TABLE = local.market_intraday_table
+      # Delayed prices (terraform/9_pricer)
+      MARKET_LATEST_TABLE = local.market_latest_table
+      PRICER_FUNCTION     = "${var.name_prefix}-pricer" # prices anything newly added
 
       # Clerk configuration for JWT validation
       CLERK_JWKS_URL = var.clerk_jwks_url
@@ -324,13 +320,23 @@ resource "aws_lambda_permission" "api_gw" {
   source_arn    = "${aws_apigatewayv2_api.main.execution_arn}/*/*"
 }
 
+# Clean page addresses for the static export: /analysis opens analysis.html,
+# /accounts/7 opens accounts/[id].html (see pages.js)
+resource "aws_cloudfront_function" "pages" {
+  name    = "${local.name_prefix}-pages"
+  runtime = "cloudfront-js-2.0"
+  comment = "Maps page addresses to the exported HTML files"
+  publish = true
+  code    = file("${path.module}/pages.js")
+}
+
 # CloudFront distribution
 resource "aws_cloudfront_distribution" "main" {
   enabled             = true
   is_ipv6_enabled     = true
   default_root_object = "index.html"
   tags                = local.common_tags
-  comment             = "${title(var.name_prefix)} Financial Advisor Frontend"
+  comment             = "${title(var.name_prefix)} AI frontend"
 
   # S3 origin for frontend
   origin {
@@ -371,6 +377,11 @@ resource "aws_cloudfront_distribution" "main" {
       }
     }
 
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.pages.arn
+    }
+
     viewer_protocol_policy = "redirect-to-https"
     min_ttl                = 0
     default_ttl            = 3600
@@ -398,18 +409,9 @@ resource "aws_cloudfront_distribution" "main" {
     max_ttl                = 0
   }
 
-  # Custom error pages for SPA routing
-  custom_error_response {
-    error_code         = 404
-    response_code      = 200
-    response_page_path = "/index.html"
-  }
-
-  custom_error_response {
-    error_code         = 403
-    response_code      = 200
-    response_page_path = "/index.html"
-  }
+  # No custom error responses: the pages function maps page addresses to their
+  # files, an unknown one gets the bucket's 404.html, and the API's own 403 and
+  # 404 answers (which also pass through here) reach the browser unchanged.
 
   restrictions {
     geo_restriction {

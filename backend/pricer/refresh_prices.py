@@ -1,7 +1,7 @@
 """
-Pricer v2: instrument prices, daily bars, mutual-fund NAVs and portfolio snapshots.
+Pricer: prices, daily bars, mutual-fund NAVs, fund search data and portfolio snapshots.
 
-backend/pricer is the only writer of instruments.current_price
+backend/pricer is the only writer of market prices
 (backend/test_price_writers.py enforces this). Every price is stored with
 prev_close, price_as_of, price_source and price_status:
 
@@ -9,40 +9,51 @@ prev_close, price_as_of, price_source and price_status:
   held     the new price moved more than 20% from the previous close; the old
            price stays until a later run sees the same value again (within 2%)
   stale    price_as_of is older than STALE_AFTER
-  missing  no price at all
+  missing  no price yet
 
-What gets priced: every catalogue instrument with a Yahoo ticker or an AMFI
-scheme code, plus every symbol anyone holds (held stocks without a ticker are
-tried as SYMBOL.NS).
+What gets priced: every listing or fund that somebody holds or watches.
+Adding one prices it straight away (price_symbols). People's own assets
+(owner_clerk_user_id set) are never touched: only their owner values them.
 
-During the session, exchange prices are 15 minutes delayed on purpose
-(Phase 5): the price is the close of the newest 5-minute bar that ended at
-least DELAY ago, whatever the source's own delay. The same delayed prices, the
-Nifty 50 and India VIX go to DynamoDB (src/market_live.py) for
-GET /api/market/snapshot.
+current_price and daily bars are always in rupees. A foreign listing also keeps
+its price in its own currency and the exchange rate used (native_price, fx_rate).
+
+During the session, Indian exchange prices are 15 minutes delayed on purpose:
+the price is the close of the newest 5-minute bar that ended at least DELAY ago,
+whatever the source's own delay. The same delayed prices go to DynamoDB
+(src/market_live.py) for GET /api/market/snapshot. Foreign listings are priced
+once a day from completed sessions only.
 """
 
 import logging
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from src import market_live
+from src.catalogue import Exchange, exchange_for_ticker, is_foreign
+from src.market_session import IST, holidays_between
 
-from sources import Bar, IntradayBar, Nav, fetch_amfi_navs, fetch_yahoo_daily, fetch_yahoo_intraday
+from sources import (
+    AMFI_FUND_HOUSES, AMFI_HISTORY_DAYS, Bar, IntradayBar, Nav, fetch_amfi_file, fetch_amfi_nav_history,
+    fetch_yahoo_daily, fetch_yahoo_intraday, parse_amfi_navs, parse_amfi_schemes,
+)
 
 logger = logging.getLogger(__name__)
 
-IST = ZoneInfo("Asia/Kolkata")
 SESSION_CLOSE = time(15, 30)
 BARS_FINAL_AFTER = time(15, 45)  # today's daily bar is final after this
+SETTLE = timedelta(minutes=30)  # a foreign session's bar is final this long after its close
 MAX_JUMP = 0.20
 CONFIRM_TOLERANCE = 0.02
 STALE_AFTER = timedelta(days=4)  # a weekend plus a holiday
 DELAY = timedelta(minutes=market_live.DELAY_MINUTES)
 BAR = timedelta(minutes=market_live.BAR_MINUTES)
-RECENT = timedelta(minutes=60)  # intraday points rewritten each run, so a missed run leaves no gap
+HISTORY = "2y"  # daily bars stored when an instrument is added
+HISTORY_DAYS = 730
 
 YAHOO = "yahoo"
 AMFI = "amfi"
@@ -52,11 +63,13 @@ AMFI = "amfi"
 class PriceUpdate:
     symbol: str
     status: str  # "ok" or "held"
-    price: Optional[float]  # the new current_price; None when held
+    price: Optional[float]  # the new current_price in rupees; None when held
     prev_close: Optional[float]
     as_of: datetime
     source: str
     held_price: Optional[float] = None
+    native_price: Optional[float] = None  # in the listing's own currency, foreign listings only
+    fx_rate: Optional[float] = None  # rupees per unit of that currency
 
 
 # ---------------------------------------------------------------------------
@@ -116,11 +129,6 @@ def apply_delay(bars: List[Bar], quote: Optional[Quote], now: datetime) -> Tuple
     return bars[:-1] + [today], quote.as_of
 
 
-def recent_points(bars: List[IntradayBar], now: datetime, full_day: bool = False) -> List[Tuple[datetime, float]]:
-    """(bar end, close) for today's shown bars: the last hour's, or the whole day's."""
-    return [(b.start + BAR, b.close) for b in shown_bars(bars, now) if full_day or b.start + BAR > now - DELAY - RECENT]
-
-
 def decide_price(symbol: str, bars: List[Bar], stored: Dict, now: datetime,
                  as_of: Optional[datetime] = None) -> Optional[PriceUpdate]:
     """Turn a ticker's recent daily bars into a price update, applying the ±20% hold."""
@@ -130,7 +138,8 @@ def decide_price(symbol: str, bars: List[Bar], stored: Dict, now: datetime,
     prev_close = bars[-2].close if len(bars) >= 2 else None
     as_of = as_of or bar_as_of(latest.trade_date, now)
 
-    if prev_close and abs(latest.close / prev_close - 1) > MAX_JUMP:
+    # The very first price has nothing to fall back on, so it can't be held
+    if stored.get("current_price") and prev_close and abs(latest.close / prev_close - 1) > MAX_JUMP:
         held = stored.get("held_price")
         confirmed = (
             stored.get("price_status") == "held"
@@ -154,6 +163,50 @@ def final_bars(bars: List[Bar], now: datetime) -> List[Bar]:
     local = now.astimezone(IST)
     today = local.date()
     return [b for b in bars if b.trade_date < today or (b.trade_date == today and local.time() >= BARS_FINAL_AFTER)]
+
+
+def finished_bars(bars: List[Bar], exchange: Exchange, now: datetime) -> List[Bar]:
+    """A foreign listing's bars, without the session that is still trading."""
+    def settled(day: date) -> bool:
+        return now >= datetime.combine(day, exchange.close, ZoneInfo(exchange.timezone)) + SETTLE
+
+    return [b for b in bars if settled(b.trade_date)]
+
+
+def rate_on(rates: List[Bar], day: date) -> Optional[float]:
+    """The exchange rate on a day: that day's close, or the last one before it."""
+    i = bisect_right([r.trade_date for r in rates], day)
+    return rates[i - 1].close if i else None
+
+
+def to_rupees(bars: List[Bar], rates: List[Bar], divisor: int = 1) -> List[Bar]:
+    """Bars in rupees, each at its own day's exchange rate. Days before the first known rate are dropped."""
+    converted = []
+    for bar in bars:
+        rate = rate_on(rates, bar.trade_date)
+        if rate is None:
+            continue
+
+        def rupees(value: Optional[float]) -> Optional[float]:
+            return None if value is None else value * rate / divisor
+
+        converted.append(replace(bar, open=rupees(bar.open), high=rupees(bar.high), low=rupees(bar.low),
+                                 close=rupees(bar.close), adj_close=rupees(bar.adj_close)))
+    return converted
+
+
+def decide_foreign_price(symbol: str, native: List[Bar], rates: List[Bar], exchange: Exchange,
+                         stored: Dict) -> Tuple[Optional[PriceUpdate], List[Bar]]:
+    """The latest completed close in rupees, and the rupee bars behind it."""
+    bars = to_rupees(native, rates, exchange.divisor)
+    if not bars:
+        return None, []
+    latest = bars[-1].trade_date
+    as_of = datetime.combine(latest, exchange.close, ZoneInfo(exchange.timezone))
+    update = decide_price(symbol, bars, stored, as_of, as_of=as_of)
+    update.native_price = native[-1].close / exchange.divisor
+    update.fx_rate = rate_on(rates, latest)
+    return update, bars
 
 
 def is_stale(as_of: Optional[datetime], now: datetime) -> bool:
@@ -194,24 +247,27 @@ def _timestamp(value) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def load_targets(db) -> List[Dict]:
+def load_targets(db, symbols: Optional[List[str]] = None) -> List[Dict]:
+    """Listings and funds somebody holds or watches, or exactly the given symbols. Never people's own assets."""
     rows = db.query_raw(
         """
-        SELECT symbol, yahoo_ticker, amfi_scheme_code, current_price, prev_close,
-               price_as_of::text AS price_as_of, price_source, price_status, held_price
-        FROM instruments
-        WHERE yahoo_ticker IS NOT NULL
-           OR amfi_scheme_code IS NOT NULL
-           OR symbol IN (SELECT DISTINCT symbol FROM positions)
-        ORDER BY symbol
-        """
+        SELECT i.symbol, i.yahoo_ticker, i.amfi_scheme_code, i.current_price, i.prev_close,
+               i.price_as_of::text AS price_as_of, i.price_source, i.price_status, i.held_price
+        FROM instruments i
+        WHERE i.owner_clerk_user_id IS NULL
+          AND (i.yahoo_ticker IS NOT NULL OR i.amfi_scheme_code IS NOT NULL)
+          AND CASE WHEN CAST(:symbols AS text) IS NULL
+                   THEN EXISTS (SELECT 1 FROM positions p WHERE p.symbol = i.symbol)
+                     OR EXISTS (SELECT 1 FROM watchlist w WHERE w.symbol = i.symbol)
+                   ELSE i.symbol = ANY(string_to_array(:symbols, ',')) END
+        ORDER BY i.symbol
+        """,
+        _params(symbols=",".join(symbols) if symbols is not None else None),
     )
     for row in rows:
         row["held_price"] = _float(row.get("held_price"))
         row["current_price"] = _float(row.get("current_price"))
         row["price_as_of"] = _timestamp(row.get("price_as_of"))
-        if not row.get("yahoo_ticker") and not row.get("amfi_scheme_code"):
-            row["yahoo_ticker"] = f"{row['symbol']}.NS"  # held stock added by a user
     return rows
 
 
@@ -226,12 +282,13 @@ def write_price(db, update: PriceUpdate) -> None:
         """
         UPDATE instruments
         SET current_price = :price::numeric, prev_close = :prev_close::numeric,
+            native_price = :native_price::numeric, fx_rate = :fx_rate::numeric,
             price_as_of = :as_of::timestamptz, price_source = :source,
             price_status = 'ok', held_price = NULL
-        WHERE symbol = :symbol
+        WHERE symbol = :symbol AND owner_clerk_user_id IS NULL
         """,
-        _params(price=update.price, prev_close=update.prev_close, as_of=update.as_of,
-                source=update.source, symbol=update.symbol),
+        _params(price=update.price, prev_close=update.prev_close, native_price=update.native_price,
+                fx_rate=update.fx_rate, as_of=update.as_of, source=update.source, symbol=update.symbol),
     )
 
 
@@ -277,16 +334,15 @@ def previous_bar_close(db, symbol: str, before: date) -> Optional[float]:
 # Jobs
 # ---------------------------------------------------------------------------
 
-def refresh_exchange_prices(db, now: datetime, full_day: bool = False) -> Dict[str, Any]:
-    """Batched Yahoo downloads (daily and 5-minute bars) for every exchange-traded target and index.
+def refresh_exchange_prices(db, now: datetime, targets: Optional[List[Dict]] = None, period: str = "10d") -> Dict[str, Any]:
+    """Batched Yahoo downloads (daily and 5-minute bars) for every NSE and BSE target.
 
     Writes delayed prices to Aurora, then publishes the same prices to DynamoDB.
-    full_day rewrites all of today's intraday points instead of the last hour's.
     """
-    targets = [t for t in load_targets(db) if t.get("yahoo_ticker")]
-    index_tickers = {ticker: series_id for series_id, (_, ticker) in market_live.INDICES.items()}
-    tickers = [t["yahoo_ticker"] for t in targets] + list(index_tickers)
-    bars_by_ticker = fetch_yahoo_daily(tickers)
+    targets = load_targets(db) if targets is None else targets
+    targets = [t for t in targets if t.get("yahoo_ticker") and not is_foreign(t["yahoo_ticker"])]
+    tickers = [t["yahoo_ticker"] for t in targets]
+    bars_by_ticker = fetch_yahoo_daily(tickers, period=period)
     try:
         intraday = fetch_yahoo_intraday(tickers)
     except Exception as e:
@@ -296,7 +352,6 @@ def refresh_exchange_prices(db, now: datetime, full_day: bool = False) -> Dict[s
 
     results: Dict[str, str] = {}
     live: List[Dict] = []
-    points: List[Dict] = []
     for target in targets:
         symbol, ticker = target["symbol"], target["yahoo_ticker"]
         bars = bars_by_ticker.get(ticker, [])
@@ -311,36 +366,57 @@ def refresh_exchange_prices(db, now: datetime, full_day: bool = False) -> Dict[s
             write_price(db, update)
             stored = write_bars(db, symbol, final_bars(bars, now), YAHOO)
             if update.status == "held":
-                results[symbol] = f"held {update.held_price} (prev close {update.prev_close})"
-                logger.warning(f"{symbol}: {update.held_price} is >20% from {update.prev_close}; held for confirmation")
+                results[symbol] = _held(update)
                 continue  # DynamoDB keeps the last confirmed price
             results[symbol] = f"{update.price} ({stored} bars)"
-            live.append(_live_item(symbol, "instrument", None, update, quote, now))
-            points += market_live.intraday_items(symbol, recent_points(intraday.get(ticker, []), now, full_day))
+            live.append(_live_item(symbol, update, quote, now))
         except Exception as e:
             logger.error(f"{symbol}: price refresh failed: {e}")
             results[symbol] = f"error: {e}"
 
-    for ticker, series_id in index_tickers.items():
-        quote = delayed_quote(intraday.get(ticker, []), now)
-        shown, as_of = apply_delay(bars_by_ticker.get(ticker, []), quote, now)
-        if not shown:
-            results[series_id] = "no data"
-            continue
-        # Index levels skip the ±20% hold: India VIX can move that much in a day
-        prev_close = shown[-2].close if len(shown) >= 2 else None
-        update = PriceUpdate(series_id, "ok", shown[-1].close, prev_close, as_of or bar_as_of(shown[-1].trade_date, now), YAHOO)
-        results[series_id] = f"{update.price}"
-        live.append(_live_item(series_id, "index", market_live.INDICES[series_id][0], update, quote, now))
-        points += market_live.intraday_items(series_id, recent_points(intraday.get(ticker, []), now, full_day))
-
-    return {"prices": results, "live": publish_live(db, live, points, now)}
+    return {"prices": results, "live": publish_live(live, now)}
 
 
-def _live_item(symbol: str, kind: str, name: Optional[str], update: PriceUpdate, quote: Optional[Quote], now: datetime) -> Dict:
+def _held(update: PriceUpdate) -> str:
+    logger.warning(f"{update.symbol}: {update.held_price} is >20% from {update.prev_close}; held for confirmation")
+    return f"held {update.held_price} (prev close {update.prev_close})"
+
+
+def refresh_global_prices(db, now: datetime, targets: Optional[List[Dict]] = None, period: str = "10d") -> Dict[str, str]:
+    """Foreign listings: the last completed close, in rupees at that day's exchange rate."""
+    targets = load_targets(db) if targets is None else targets
+    targets = [t for t in targets if is_foreign(t.get("yahoo_ticker"))]
+    if not targets:
+        return {}
+    exchanges = {t["symbol"]: exchange_for_ticker(t["yahoo_ticker"]) for t in targets}
+    pairs = {e.currency: f"{e.currency}INR=X" for e in exchanges.values()}
+    downloaded = fetch_yahoo_daily([t["yahoo_ticker"] for t in targets] + list(pairs.values()), period=period)
+
+    results: Dict[str, str] = {}
+    for target in targets:
+        symbol, exchange = target["symbol"], exchanges[target["symbol"]]
+        try:
+            native = finished_bars(downloaded.get(target["yahoo_ticker"], []), exchange, now)
+            rates = downloaded.get(pairs[exchange.currency], [])
+            update, bars = decide_foreign_price(symbol, native, rates, exchange, target)
+            if update is None:
+                results[symbol] = "no data"
+                logger.warning(f"{symbol}: no price or no {exchange.currency} rate")
+                continue
+            write_price(db, update)
+            stored = write_bars(db, symbol, bars, YAHOO)
+            results[symbol] = _held(update) if update.status == "held" else (
+                f"{update.price:.2f} ({exchange.currency} {update.native_price:.2f} at {update.fx_rate:.4f}, {stored} bars)")
+        except Exception as e:
+            logger.error(f"{symbol}: price refresh failed: {e}")
+            results[symbol] = f"error: {e}"
+    return results
+
+
+def _live_item(symbol: str, update: PriceUpdate, quote: Optional[Quote], now: datetime) -> Dict:
     today = quote is not None and update.as_of == quote.as_of  # the day range only while the quote is the price
     return market_live.latest_item(
-        symbol, kind=kind, name=name, price=update.price, prev_close=update.prev_close, as_of=update.as_of,
+        symbol, price=update.price, prev_close=update.prev_close, as_of=update.as_of,
         source=update.source, updated_at=now,
         day_open=quote.day_open if today else None,
         day_high=quote.day_high if today else None,
@@ -348,31 +424,27 @@ def _live_item(symbol: str, kind: str, name: Optional[str], update: PriceUpdate,
     )
 
 
-def publish_live(db, live: List[Dict], points: List[Dict], now: datetime) -> str:
-    """Write the delayed prices and intraday points to DynamoDB. A failure here never undoes the Aurora prices."""
+def publish_live(live: List[Dict], now: datetime) -> str:
+    """Write the delayed prices to DynamoDB. A failure here never undoes the Aurora prices."""
     try:
         today = now.astimezone(IST).date()
-        holidays = db.market.holidays(today - timedelta(days=7), today + timedelta(days=60))
+        holidays = holidays_between(today - timedelta(days=7), today + timedelta(days=60))
         written = market_live.write_latest(live + [market_live.meta_item(holidays, YAHOO, now)])
-        market_live.write_intraday(points)
-        return f"{written - 1} prices, {len(points)} intraday points"
+        return f"{written - 1} prices"
     except Exception as e:
         logger.error(f"Publishing to DynamoDB failed: {e}")
         return f"error: {e}"
 
 
-def refresh_navs(db, now: datetime) -> Dict[str, str]:
-    """Latest AMFI NAV for every fund with a scheme code."""
-    targets = [t for t in load_targets(db) if t.get("amfi_scheme_code")]
-    navs = fetch_amfi_navs(t["amfi_scheme_code"] for t in targets)
-
+def refresh_navs(db, navs: Dict[str, Nav], targets: List[Dict]) -> Dict[str, str]:
+    """Store the latest NAV of every given fund."""
     results: Dict[str, str] = {}
     for target in targets:
         symbol = target["symbol"]
         nav = navs.get(target["amfi_scheme_code"])
         if nav is None:
-            results[symbol] = "not in NAVAll.txt"
-            logger.warning(f"{symbol}: scheme {target['amfi_scheme_code']} not found in AMFI file")
+            results[symbol] = "no NAV from AMFI"
+            logger.warning(f"{symbol}: no NAV for scheme {target['amfi_scheme_code']}")
             continue
         try:
             update = decide_nav(symbol, nav, previous_bar_close(db, symbol, nav.nav_date))
@@ -385,13 +457,86 @@ def refresh_navs(db, now: datetime) -> Dict[str, str]:
     return results
 
 
+def refresh_funds(db, catalogue: bool) -> Dict[str, Any]:
+    """The day's NAVs for held and watched funds and, with catalogue, every scheme for search."""
+    text = fetch_amfi_file()
+    targets = [t for t in load_targets(db) if t.get("amfi_scheme_code")]
+    navs = parse_amfi_navs(text, (t["amfi_scheme_code"] for t in targets))
+    body: Dict[str, Any] = {"navs": refresh_navs(db, navs, targets)}
+    if catalogue:
+        body["fund_schemes"] = db.fund_schemes.replace_current(current_schemes(parse_amfi_schemes(text)))
+    return body
+
+
+def current_schemes(schemes: List[Dict]) -> List[Dict]:
+    """Schemes still publishing a NAV: AMFI's file keeps merged and matured ones for years."""
+    newest = max((s["nav_date"] for s in schemes), default=None)
+    if newest is None:
+        return []
+    cutoff = (date.fromisoformat(newest) - timedelta(days=30)).isoformat()
+    return [s for s in schemes if s["nav_date"] >= cutoff]
+
+
+def add_nav_history(db, target: Dict, fund_house: Optional[str], today: date, days: int = HISTORY_DAYS) -> int:
+    """Past NAVs for one fund, from its fund house's history report (a few 90-day reports at a time)."""
+    code = AMFI_FUND_HOUSES.get(fund_house or "")
+    if code is None:
+        logger.warning(f"{target['symbol']}: no AMFI code for fund house {fund_house!r}, so no history")
+        return 0
+    spans, end = [], today
+    while end > today - timedelta(days=days):
+        start = max(end - timedelta(days=AMFI_HISTORY_DAYS - 1), today - timedelta(days=days))
+        spans.append((start, end))
+        end = start - timedelta(days=1)
+    scheme = target["amfi_scheme_code"]
+    with ThreadPoolExecutor(4) as pool:
+        reports = pool.map(lambda span: fetch_amfi_nav_history(code, *span, {scheme}), spans)
+        navs = {n.nav_date: n.nav for report in reports for n in report}
+    return write_bars(db, target["symbol"], [Bar(d, None, None, None, v, v, None) for d, v in sorted(navs.items())], AMFI)
+
+
+def price_symbols(db, symbols: List[str], now: datetime) -> Dict[str, Any]:
+    """Price newly added instruments now, with two years of history.
+
+    Funds get the NAV already in fund_schemes first, so it shows at once, and
+    their history after it.
+    """
+    targets = load_targets(db, symbols)
+    body: Dict[str, Any] = {}
+    if any(t.get("yahoo_ticker") and not is_foreign(t["yahoo_ticker"]) for t in targets):
+        body.update(refresh_exchange_prices(db, now, targets, HISTORY))
+    if any(is_foreign(t.get("yahoo_ticker")) for t in targets):
+        body["global"] = refresh_global_prices(db, now, targets, HISTORY)
+    funds = [t for t in targets if t.get("amfi_scheme_code")]
+    if funds:
+        schemes = {t["symbol"]: db.fund_schemes.find(t["amfi_scheme_code"]) or {} for t in funds}
+        navs = {
+            s["scheme_code"]: Nav(s["scheme_code"], float(s["nav"]), date.fromisoformat(s["nav_date"]))
+            for s in schemes.values() if s.get("nav")
+        }
+        body["navs"] = refresh_navs(db, navs, funds)
+        history = {}
+        for target in funds:
+            try:
+                history[target["symbol"]] = add_nav_history(db, target, schemes[target["symbol"]].get("fund_house"),
+                                                            now.astimezone(IST).date())
+            except Exception as e:
+                logger.error(f"{target['symbol']}: NAV history failed: {e}")
+                history[target["symbol"]] = f"error: {e}"
+        body["nav_history"] = history
+        refresh_navs(db, navs, funds)  # again, now that the previous NAV is known
+    return body
+
+
 def mark_stale(db, now: datetime) -> None:
     db.execute_raw(
-        "UPDATE instruments SET price_status = 'stale' WHERE price_status = 'ok' AND price_as_of < :cutoff::timestamptz",
+        "UPDATE instruments SET price_status = 'stale' "
+        "WHERE price_status = 'ok' AND owner_clerk_user_id IS NULL AND price_as_of < :cutoff::timestamptz",
         _params(cutoff=now - STALE_AFTER),
     )
     db.execute_raw(
-        "UPDATE instruments SET price_status = 'missing' WHERE current_price IS NULL OR current_price = 0"
+        "UPDATE instruments SET price_status = 'missing' "
+        "WHERE owner_clerk_user_id IS NULL AND (current_price IS NULL OR current_price = 0)"
     )
 
 

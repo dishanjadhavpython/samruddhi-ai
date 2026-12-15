@@ -9,7 +9,6 @@ const SURFACE_NAMES: Record<FeedbackSurface, string> = {
   report: "the written report",
   retirement: "the retirement analysis",
   charts: "the charts",
-  market_narrative: "today's market note",
   other: "an AI-written text",
 };
 
@@ -114,7 +113,7 @@ export function ReportProblemModal({ open, onClose, surface, jobId }: ReportProb
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             className="sm-field !h-auto py-2.5 leading-6"
-            placeholder="For example: the second paragraph says the index is 12% below its high, but the Market page says 10%."
+            placeholder="For example: the second paragraph says equity is 60% of my portfolio, but the Holdings page says 72%."
           />
         </Field>
       </div>

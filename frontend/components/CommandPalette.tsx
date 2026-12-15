@@ -1,20 +1,21 @@
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Bot,
+  Building2,
   CircleDollarSign,
   CornerDownLeft,
+  Eye,
   EyeOff,
   FileText,
   Flag,
   LayoutDashboard,
-  LineChart,
+  Loader2,
   MoonStar,
   Play,
   Plus,
   Search,
   Shapes,
   ShieldCheck,
-  Split,
   TrendingUp,
 } from "lucide-react";
 import { useRouter } from "next/router";
@@ -22,8 +23,10 @@ import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useAnalysis } from "../lib/analysis-context";
 import { formatDateTime } from "../lib/format";
 import { OPEN_PALETTE_EVENT } from "../lib/hooks";
+import { companyHref, labelOf, useInstrumentSearch } from "../lib/instruments";
 import { usePortfolio } from "../lib/portfolio-context";
 import { usePreferences } from "../lib/preferences";
+import { resultDetail } from "./InstrumentSearch";
 import { AccountTile } from "./ui";
 
 interface Command {
@@ -36,7 +39,7 @@ interface Command {
   run: () => void;
 }
 
-/** ⌘K / Ctrl+K — jump to any page, account, holding or report, or run an action. */
+/** ⌘K / Ctrl+K — jump to any page, account, holding, company, fund or report, or run an action. */
 export default function CommandPalette() {
   const router = useRouter();
   const { accounts, metrics } = usePortfolio();
@@ -45,6 +48,7 @@ export default function CommandPalette() {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
+  const search = useInstrumentSearch(query, open);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -80,9 +84,9 @@ export default function CommandPalette() {
       { id: "p-hold", group: "Pages", label: "Holdings", icon: icon(Shapes), run: go("/holdings"), keywords: "positions stocks etf funds" },
       { id: "p-acc", group: "Pages", label: "Accounts", icon: icon(CircleDollarSign), run: go("/accounts"), keywords: "epf ppf nps demat" },
       { id: "p-goals", group: "Pages", label: "Goals & retirement", icon: icon(Flag), run: go("/goals"), keywords: "settings targets retirement projection monte carlo" },
-      { id: "p-perf", group: "Pages", label: "Performance", icon: icon(TrendingUp), run: go("/performance"), keywords: "returns xirr gain benchmark transactions" },
-      { id: "p-market", group: "Pages", label: "Nifty 50 market context", icon: icon(LineChart), run: go("/market"), keywords: "market index valuation pe pb vix drawdown nifty" },
-      { id: "p-explore", group: "Pages", label: "Lump sum or stagger", icon: icon(Split), run: go("/explore"), keywords: "idle cash invest stagger stp lump sum history" },
+      { id: "p-perf", group: "Pages", label: "Performance", icon: icon(TrendingUp), run: go("/performance"), keywords: "returns xirr gain transactions" },
+      { id: "p-search", group: "Pages", label: "Search companies and funds", icon: icon(Search), run: go("/search"), keywords: "find stock share mutual fund isin add" },
+      { id: "p-watch", group: "Pages", label: "Watchlist", icon: icon(Eye), run: go("/watchlist"), keywords: "follow watch prices" },
       { id: "p-team", group: "Pages", label: "AI team", icon: icon(Bot), run: go("/ai-team"), keywords: "agents planner runs history" },
       { id: "p-ai-use", group: "Pages", label: "How AI is used here", icon: icon(ShieldCheck), run: go("/ai-use"), keywords: "ai disclosure checks evals safety report problem audit" },
       { id: "p-rep", group: "Pages", label: "Reports", icon: icon(FileText), run: go("/analysis"), keywords: "analysis charts report" },
@@ -105,11 +109,11 @@ export default function CommandPalette() {
       list.push({
         id: `h-${holding.symbol}`,
         group: "Holdings",
-        label: holding.symbol,
-        hint: holding.name,
+        label: holding.label,
+        hint: holding.sublabel,
         keywords: holding.name,
         icon: icon(Shapes),
-        run: go(`/holdings?q=${encodeURIComponent(holding.symbol)}`),
+        run: go(holding.instrument ? companyHref(holding.instrument.ref) : "/holdings"),
       }),
     );
     jobs
@@ -132,8 +136,23 @@ export default function CommandPalette() {
     const matches = q
       ? commands.filter((c) => `${c.label} ${c.hint ?? ""} ${c.keywords ?? ""} ${c.group}`.toLowerCase().includes(q))
       : commands.filter((c) => c.group === "Pages" || c.group === "Actions");
-    return matches.slice(0, 40);
-  }, [commands, query]);
+    // Then anything else the exchanges and AMFI list, leaving out what's already shown as a holding
+    const held = new Set(metrics.holdings.map((h) => h.symbol));
+    const found = q
+      ? search.results
+          .filter((r) => !held.has(r.symbol))
+          .slice(0, 8)
+          .map<Command>((r) => ({
+            id: `s-${r.ref}`,
+            group: "Companies and funds",
+            label: r.name,
+            hint: labelOf(r) === r.name ? undefined : resultDetail(r),
+            icon: <Building2 className="h-4 w-4" strokeWidth={2} />,
+            run: () => router.push(companyHref(r.ref)),
+          }))
+      : [];
+    return [...matches.slice(0, 40), ...found];
+  }, [commands, query, search.results, metrics.holdings, router]);
 
   useEffect(() => setCursor(0), [query]);
 
@@ -191,7 +210,7 @@ export default function CommandPalette() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={onKeyDown}
-                placeholder="Search pages, accounts, holdings…"
+                placeholder="Pages, holdings, or any company or fund…"
                 className="h-14 flex-1 bg-transparent text-[15px] text-ink outline-none placeholder:text-muted"
                 role="combobox"
                 aria-expanded="true"
@@ -201,7 +220,7 @@ export default function CommandPalette() {
               <kbd className="sm-kbd">Esc</kbd>
             </div>
             <div ref={listRef} id="palette-list" role="listbox" className="sm-scroll-thin max-h-[52vh] overflow-y-auto p-2">
-              {filtered.length === 0 && <p className="px-3 py-8 text-center text-[13.5px] text-muted">Nothing matches &ldquo;{query}&rdquo;.</p>}
+              {filtered.length === 0 && !search.loading && <p className="px-3 py-8 text-center text-[13.5px] text-muted">Nothing matches &ldquo;{query}&rdquo;.</p>}
               {filtered.map((command, index) => {
                 const header = command.group !== lastGroup ? command.group : null;
                 lastGroup = command.group;
@@ -230,6 +249,13 @@ export default function CommandPalette() {
                   </div>
                 );
               })}
+              {search.loading && (
+                <p className="flex items-center gap-2 px-3 py-3 text-[12.5px] text-muted" role="status">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2} />
+                  Searching companies and funds…
+                </p>
+              )}
+              {search.message && <p className="px-3 py-2 text-[12.5px] text-warn">{search.message}</p>}
             </div>
           </motion.div>
         </motion.div>

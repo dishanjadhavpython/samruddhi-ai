@@ -1,4 +1,5 @@
-import { ArrowUpRight, Bot, Coins, Compass, Flag, Globe2, Layers, Play, Plus, Scale, Sparkles, Wallet } from "lucide-react";
+import { ArrowUpRight, Bot, Compass, Flag, Globe2, Layers, Play, Plus, Scale, Sparkles, Wallet } from "lucide-react";
+import { useUser } from "@clerk/nextjs";
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { assetClassColor, CompositionBar, DonutWithLegend, DriftRows, driftStatus, Gauge, HBarList, MoneyFlow, SERIES, toSlices } from "../components/charts";
@@ -10,9 +11,9 @@ import { isActive, progressOf, reportTextOf } from "../lib/agents";
 import { useAnalysis } from "../lib/analysis-context";
 import { formatPct, greeting, labelize, timeAgo } from "../lib/format";
 import { useProjectionAssumptions } from "../lib/assumptions";
-import { computeDrift, dematCash, investmentHorizon, rankEntries } from "../lib/portfolio";
+import { shortLabelOf } from "../lib/instruments";
+import { computeDrift, rankEntries } from "../lib/portfolio";
 import { describeAsOf, describeExchangeDelay, freshnessOf, latestExchangeAsOf } from "../lib/pricing";
-import { MarketChip } from "../components/market";
 import { usePortfolio } from "../lib/portfolio-context";
 import { runProjection } from "../lib/projection";
 import { useApi } from "../lib/http";
@@ -55,7 +56,7 @@ function EmptyPortfolio() {
       <div className="relative max-w-xl px-7 py-12 sm:px-10 sm:py-16">
         <h2 className="font-display text-[32px] font-semibold leading-[1.1] tracking-[-0.03em] sm:text-[40px]">Add your first account</h2>
         <p className="mt-3 text-[15px] leading-7 text-white/75">
-          Add an EPF, PPF, NPS or demat account and the holdings inside it. Your dashboard, charts and the AI team all work from these.
+          Add an EPF, PPF, NPS or demat account and whatever it holds: any listed company, fund or asset of your own. Your dashboard, charts and the AI team all work from these.
         </p>
         <div className="mt-7 flex flex-wrap gap-2">
           <LinkButton href="/accounts?new=1" variant="primary" size="lg" icon={<Plus className="h-4 w-4" strokeWidth={2.4} />}>
@@ -75,7 +76,8 @@ export default function Dashboard() {
   const { jobs, activeJob, startAnalysis, starting } = useAnalysis();
   const { assumptions } = useProjectionAssumptions();
 
-  const name = user?.display_name?.split(" ")[0];
+  const { user: clerkUser } = useUser();
+  const name = (user?.display_name || clerkUser?.firstName)?.split(" ")[0];
   const hasData = accounts.length > 0;
   const running = isActive(activeJob);
   const latest = jobs.find((j) => j.status === "completed");
@@ -88,7 +90,7 @@ export default function Dashboard() {
   const holdingSlices = useMemo(() => {
     const top = metrics.holdings.slice(0, 5);
     const rest = metrics.holdings.slice(5).reduce((s, h) => s + h.value, 0);
-    const slices = top.map((h, i) => ({ key: h.symbol, label: h.symbol, value: h.value, color: SERIES[i] }));
+    const slices = top.map((h, i) => ({ key: h.symbol, label: shortLabelOf(h), value: h.value, color: SERIES[i] }));
     if (rest > 0) slices.push({ key: "other", label: `${metrics.holdings.length - 5} others`, value: rest, color: "var(--axis)" });
     return slices;
   }, [metrics.holdings]);
@@ -119,11 +121,6 @@ export default function Dashboard() {
       assumptions,
     );
   }, [user, metrics, assumptions]);
-
-  // Idle cash: demat cash only, and only for horizons long enough for equity context
-  const idleCash = dematCash(accounts);
-  const horizon = investmentHorizon(user);
-  const showIdleCash = idleCash > 0 && (horizon === null || horizon >= 3);
 
   const sectorItems = rankEntries(metrics.sectors, 6).map(([key, value], i) => ({ key, label: labelize(key), value, color: key === "other" ? "var(--axis)" : SERIES[i] }));
   const sectorTotal = Object.values(metrics.sectors).reduce((s, v) => s + v, 0);
@@ -164,7 +161,6 @@ export default function Dashboard() {
         actions={
           hasData && (
             <>
-              <MarketChip />
               <LinkButton href="/holdings" variant="secondary" icon={<Layers className="h-4 w-4" strokeWidth={2} />}>
                 Holdings
               </LinkButton>
@@ -298,23 +294,9 @@ export default function Dashboard() {
             </Card>
           </div>
 
-          <Card title="Where the money sits" subtitle="Your five largest holdings by value" className={showIdleCash ? "lg:col-span-4" : "lg:col-span-7"}>
+          <Card title="Where the money sits" subtitle="Your five largest holdings by value" className="lg:col-span-7">
             <CompositionBar slices={holdingSlices} height={18} />
           </Card>
-
-          {showIdleCash && (
-            <Card title="Cash in demat" icon={<Coins className="h-4 w-4 text-muted" strokeWidth={2} />} className="lg:col-span-3" bodyClassName="!pt-2">
-              <p className="font-display text-[26px] font-semibold leading-none tracking-[-0.02em] text-ink">
-                <Money value={idleCash} compact />
-              </p>
-              <p className="mt-2 text-[12.5px] leading-5 text-muted">
-                Historically, how did investing a sum at once compare with spreading it over a few months?
-              </p>
-              <Link href="/explore" className="mt-3 inline-block text-[13px] font-semibold text-ink underline decoration-accent decoration-2 underline-offset-4">
-                Lump sum or stagger
-              </Link>
-            </Card>
-          )}
 
           <Card
             title="Against your targets"
@@ -375,7 +357,7 @@ export default function Dashboard() {
             </div>
             {metrics.holdings[0] && (
               <p className="mt-4 text-[12.5px] text-muted">
-                Largest: <span className="font-semibold text-ink">{metrics.holdings[0].symbol}</span> at {formatPct(metrics.holdings[0].weight, 1)}
+                Largest: <span className="font-semibold text-ink">{shortLabelOf(metrics.holdings[0])}</span> at {formatPct(metrics.holdings[0].weight, 1)}
                 {metrics.holdings[0].weight > 25 && (
                   <Badge tone="warn" className="ml-2 !h-5">
                     Concentrated

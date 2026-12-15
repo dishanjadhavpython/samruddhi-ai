@@ -228,7 +228,7 @@ export function Segmented<T extends string>({ value, onChange, items, size = "md
                 transition={{ type: "spring", stiffness: 500, damping: 38 }}
               />
             )}
-            <span className="relative z-10 inline-flex items-center gap-1.5">
+            <span className="relative z-10 inline-flex items-center gap-1.5 whitespace-nowrap">
               {item.icon}
               {item.label}
             </span>
@@ -301,7 +301,7 @@ export function Modal({ open, onClose, title, description, children, footer, wid
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 12, scale: 0.98, transition: { duration: 0.12 } }}
             transition={{ type: "spring", stiffness: 420, damping: 34 }}
-            className={`w-full ${width} rounded-[22px] border border-line bg-surface shadow-[var(--shadow-pop)] outline-none`}
+            className={`flex max-h-full w-full flex-col ${width} rounded-[22px] border border-line bg-surface shadow-[var(--shadow-pop)] outline-none`}
           >
             <div className="flex items-start justify-between gap-4 px-6 pb-2 pt-5">
               <div>
@@ -314,7 +314,7 @@ export function Modal({ open, onClose, title, description, children, footer, wid
                 <X className="h-[18px] w-[18px]" strokeWidth={2} />
               </button>
             </div>
-            {children && <div className="px-6 py-4">{children}</div>}
+            {children && <div className="sm-scroll-thin min-h-0 overflow-y-auto px-6 py-4">{children}</div>}
             {footer && <div className="flex flex-col-reverse gap-2 border-t border-line px-6 py-4 sm:flex-row sm:justify-end">{footer}</div>}
           </motion.div>
         </motion.div>

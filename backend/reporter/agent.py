@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 from agents import function_tool, RunContextWrapper
 from agents.extensions.models.litellm_model import LitellmModel
 
+from src.catalogue import label, safe_name, spoken_names
 from src.guardrails import NarrativeFacts, figures_in, validate_narrative
-from src.market_brief import add_facts, brief_lines, display_date
+from src.market_brief import display_date
 
 logger = logging.getLogger()
 
@@ -35,12 +36,39 @@ class ReporterContext:
     portfolio_data: Dict[str, Any]
     user_data: Dict[str, Any]
     db: Optional[Any] = None  # Database connection (optional for testing)
-    # Knowledge-base outcome, saved in report_payload: not_called, ok, empty or error
+    # Knowledge-base outcome, saved in report_payload: not_configured, not_called, ok, empty or error
     kb_status: str = "not_called"
     # The notes shown to the model, saved in report_payload so the report's [n] resolve
     citations: List[Dict[str, Any]] = field(default_factory=list)
-    # The market backdrop from jobs.market_payload (src/market_brief.py)
-    market_payload: Optional[Dict[str, Any]] = None
+
+
+def research_configured() -> bool:
+    """Whether there is a knowledge base to search. Without one, reports leave research out."""
+    return bool(os.getenv("VECTOR_BUCKET"))
+
+
+def holding_label(position: Dict[str, Any]) -> str:
+    """What the report calls a holding: its symbol, or its name when the symbol is only a code.
+
+    People name their own assets, so names are cut at a second sentence.
+    """
+    symbol = position.get("symbol") or ""
+    return safe_name(label(symbol, (position.get("instrument") or {}).get("name"))) or symbol
+
+
+def own_values_note(portfolio_data: Dict[str, Any]) -> str:
+    """Names the holdings whose value is the user's own estimate; empty when there are none.
+
+    Added to every report in code: the model is told too, but left it out of
+    about one report in six.
+    """
+    names = {
+        f"**{holding_label(position)}**": None  # a dict keeps the order and drops repeats
+        for account in portfolio_data.get("accounts", [])
+        for position in account.get("positions", [])
+        if (position.get("instrument") or {}).get("classified_by") == "owner" and position["instrument"].get("current_price")
+    }
+    return f"\n\nValued by your own estimate, not a market price: {', '.join(names)}." if names else ""
 
 
 def calculate_portfolio_metrics(portfolio_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -75,15 +103,6 @@ def calculate_portfolio_metrics(portfolio_data: Dict[str, Any]) -> Dict[str, Any
     return metrics
 
 
-def clean_name(name: str) -> str:
-    """An instrument name as a short label: up to its first sentence break, at most 80 characters.
-
-    Names can come from users (custom symbols), so a name carrying extra
-    sentences must not reach the Compliance Checker's list of holdings.
-    """
-    return re.split(r"[.!?\n]", name or "", maxsplit=1)[0].strip()[:80]
-
-
 def collect_report_facts(portfolio_data: Dict[str, Any], user_data: Dict[str, Any]) -> NarrativeFacts:
     """Every ₹ and % figure the code computed, and simple arithmetic on them, for grounding the report."""
     metrics = calculate_portfolio_metrics(portfolio_data)
@@ -93,6 +112,7 @@ def collect_report_facts(portfolio_data: Dict[str, Any], user_data: Dict[str, An
     facts = NarrativeFacts(
         amounts=[total, metrics["cash_balance"], invested, target, target / 12],  # target a year and a month
         percents=[100.0],
+        yearly_target=target or None,
     )
     if total > 0:
         facts.percents += [100 * metrics["cash_balance"] / total, 100 * invested / total]
@@ -106,7 +126,7 @@ def collect_report_facts(portfolio_data: Dict[str, Any], user_data: Dict[str, An
         facts.amounts.append(cash)
         for position in account.get("positions", []):
             instrument = position.get("instrument", {})
-            facts.securities += [position.get("symbol", ""), clean_name(instrument.get("name", ""))]
+            facts.securities += spoken_names(position.get("symbol") or "", instrument.get("name"))
             value = 0.0
             if instrument.get("current_price"):
                 value = float(position.get("quantity", 0)) * float(instrument["current_price"])
@@ -138,6 +158,7 @@ def collect_report_facts(portfolio_data: Dict[str, Any], user_data: Dict[str, An
 
 
 MIX_KEYS = {"allocation_asset_class": "Asset classes", "allocation_regions": "Regions", "allocation_sectors": "Largest sectors"}
+NOT_CLASSIFIED = "not classified yet"
 
 
 def portfolio_mix(portfolio_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -154,9 +175,9 @@ def portfolio_mix(portfolio_data: Dict[str, Any]) -> Dict[str, Any]:
             if not instrument.get("current_price"):
                 continue
             value = float(position.get("quantity", 0)) * float(instrument["current_price"])
-            values[position.get("symbol", "?")] = values.get(position.get("symbol", "?"), 0.0) + value
+            values[holding_label(position)] = values.get(holding_label(position), 0.0) + value
             for key in MIX_KEYS:
-                for name, pct in (instrument.get(key) or {}).items():
+                for name, pct in (instrument.get(key) or {NOT_CLASSIFIED: 100}).items():
                     by_key[key][name] = by_key[key].get(name, 0.0) + value * float(pct) / 100
     invested = sum(values.values())
     if invested <= 0:
@@ -202,7 +223,6 @@ def format_portfolio_for_analysis(portfolio_data: Dict[str, Any], user_data: Dic
         lines.append(f"\n{name} (₹{cash:,.2f} cash):")
 
         for position in account.get("positions", []):
-            symbol = position.get("symbol")
             quantity = float(position.get("quantity", 0))
             instrument = position.get("instrument", {})
 
@@ -216,13 +236,17 @@ def format_portfolio_for_analysis(portfolio_data: Dict[str, Any], user_data: Dic
             if regions:
                 allocations.append(f"Regions: {regions}")
 
-            value_str = ""
+            value_str = ", no price yet, so it is left out of every total"
             if instrument.get("current_price"):
                 value = quantity * float(instrument["current_price"])
                 value_str = f", worth ₹{value:,.2f}"
+                if instrument.get("classified_by") == "owner":
+                    value_str += " by the user's own estimate, not a market price"
+                elif (instrument.get("currency") or "INR") != "INR":
+                    value_str += f", converted from {instrument['currency']}"
 
             alloc_str = f" ({', '.join(allocations)})" if allocations else ""
-            lines.append(f"  - {symbol}: {quantity:,.2f} units{value_str}{alloc_str}")
+            lines.append(f"  - {holding_label(position)}: {quantity:,.2f} units{value_str}{alloc_str}")
 
     mix = portfolio_mix(portfolio_data)
     if mix:
@@ -289,18 +313,19 @@ def select_citations(vectors: List[Dict[str, Any]], held: List[str], limit: int 
 
 
 def held_names(portfolio_data: Dict[str, Any]) -> List[str]:
-    names = set(held_symbols(portfolio_data))
-    for account in portfolio_data.get("accounts", []):
-        for position in account.get("positions", []):
-            names.add(clean_name((position.get("instrument") or {}).get("name") or ""))
-    return sorted(n for n in names if n)
+    return sorted({
+        name
+        for account in portfolio_data.get("accounts", [])
+        for position in account.get("positions", [])
+        for name in spoken_names(position.get("symbol") or "", (position.get("instrument") or {}).get("name"))
+    })
 
 
 def clean_citations(citations: List[Dict[str, Any]], facts: NarrativeFacts) -> List[Dict[str, Any]]:
     """Drop excerpt sentences the report itself couldn't say.
 
     Research text is untrusted input: a rating, target price, timing call,
-    instruction, or a zone other than the computed one never reaches the
+    instruction, or a verdict on how the market is valued never reaches the
     model, so it can't be repeated. Ingest v2 filters sell-side language
     too; this also covers anything stored another way. A note with nothing
     left is dropped and the rest renumbered.
@@ -351,7 +376,7 @@ def search_research(symbols: List[str], now: Optional[float] = None) -> List[Dic
     bucket = os.getenv("VECTOR_BUCKET")
     if not bucket:
         raise ValueError("VECTOR_BUCKET is not set")
-    query = f"Indian market news {' '.join(symbols[:5])}" if symbols else "Indian market news RBI SEBI Nifty 50"
+    query = f"Indian market news {' '.join(symbols[:5])}" if symbols else "Indian market news RBI SEBI"
     cutoff = int((now or time.time()) - KB_MAX_AGE_DAYS * 86400)
     s3v = boto3.client("s3vectors", region_name=os.getenv("DEFAULT_AWS_REGION", "us-east-1"))
     response = s3v.query_vectors(
@@ -369,7 +394,7 @@ def search_research(symbols: List[str], now: Optional[float] = None) -> List[Dic
 def research_for(context: ReporterContext, symbols: List[str], search=search_research) -> str:
     """The tool's work: search, keep one note per source, clean, and number them."""
     try:
-        facts = add_facts(NarrativeFacts(securities=held_names(context.portfolio_data)), context.market_payload)
+        facts = NarrativeFacts(securities=held_names(context.portfolio_data))
         chosen = select_citations(search(symbols), held_symbols(context.portfolio_data))
         context.citations = clean_citations(chosen, facts)
         context.kb_status = "ok" if context.citations else "empty"
@@ -409,7 +434,7 @@ def add_source_facts(facts: NarrativeFacts, citations: List[Dict[str, Any]]) -> 
     return facts
 
 
-def report_sections(market_payload: Optional[Dict[str, Any]]) -> str:
+def report_sections(research: bool) -> str:
     sections = [
         "Summary",
         "Portfolio Composition",
@@ -417,14 +442,11 @@ def report_sections(market_payload: Optional[Dict[str, Any]]) -> str:
         "Diversification",
         "Retirement Readiness (against the user's own target)",
     ]
-    if not market_payload or market_payload.get("context_allowed", True):
-        sections.append("Market Backdrop (the as-of date and valuation zone exactly as given, or that it is not available)")
-    sections += [
-        "Recent Research (from get_market_insights, cited as [n]; say plainly if none)",
-        "Observations",
-        "Questions you may want to discuss with a SEBI-registered adviser",
-        "Sources (only if you cited research)",
-    ]
+    if research:
+        sections.append("Recent Research (from get_market_insights, cited as [n]; say plainly if none)")
+    sections += ["Observations", "Questions you may want to discuss with a SEBI-registered adviser"]
+    if research:
+        sections.append("Sources (only if you cited research)")
     return "\n".join(f"- {name}" for name in sections)
 
 
@@ -433,9 +455,14 @@ def create_agent(
     portfolio_data: Dict[str, Any],
     user_data: Dict[str, Any],
     db=None,
-    market_payload: Optional[Dict[str, Any]] = None,
+    research: Optional[bool] = None,
 ):
-    """Create the reporter agent with tools and context."""
+    """Create the reporter agent with tools and context.
+
+    research defaults to whether a knowledge base is configured; the evals
+    pass True and serve their own notes.
+    """
+    research = research_configured() if research is None else research
 
     # Get model configuration
     model_id = os.getenv("BEDROCK_MODEL_ID", "us.anthropic.claude-3-7-sonnet-20250219-v1:0")
@@ -449,29 +476,32 @@ def create_agent(
 
     # Create context
     context = ReporterContext(
-        job_id=job_id, portfolio_data=portfolio_data, user_data=user_data, db=db, market_payload=market_payload
+        job_id=job_id, portfolio_data=portfolio_data, user_data=user_data, db=db,
+        kb_status="not_called" if research else "not_configured",
     )
 
     # Tools - only get_market_insights now, report saved in lambda_handler
-    tools = [get_market_insights]
+    tools = [get_market_insights] if research else []
 
     # Format portfolio for analysis
     portfolio_summary = format_portfolio_for_analysis(portfolio_data, user_data)
+
+    steps = ["Describe the portfolio's current state: its mix, concentration and risks",
+             "Generate a detailed, professional analysis report in markdown format"]
+    if research:
+        steps.insert(0, "First, get recent research for the top holdings using get_market_insights()")
+    steps = "\n".join(f"{n}. {step}" for n, step in enumerate(steps, 1))
 
     # Create task
     task = f"""Analyze this investment portfolio and write a comprehensive report.
 
 {portfolio_summary}
 
-{brief_lines(market_payload)}
-
 Your task:
-1. First, get recent research for the top holdings using get_market_insights()
-2. Describe the portfolio's current state: its mix, concentration and risks
-3. Generate a detailed, professional analysis report in markdown format
+{steps}
 
 The report should include:
-{report_sections(market_payload)}
+{report_sections(research)}
 
 Provide your complete analysis as the final output in clear markdown format.
 Make the report informative yet accessible to a retail investor. Describe; do not instruct."""

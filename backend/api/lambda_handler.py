@@ -1,8 +1,7 @@
 """Lambda handler for the FastAPI application."""
 
 from mangum import Mangum
-from api.main import app
+from main import app  # the package is flat, like the agents': main.py and lookup.py sit next to this file
 
-# Create the Lambda handler
 # API Gateway passes the full path including /api/ prefix
 handler = Mangum(app, lifespan="off")

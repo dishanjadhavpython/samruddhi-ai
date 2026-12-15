@@ -31,6 +31,35 @@ def test_zerodha_tradebook_headers():
     assert first["external_ref"] == "12345" and second["txn"].txn_type == "sell"
 
 
+def test_a_preamble_names_isins_and_order_status():
+    # The layout of broker order histories that start with the client's details; the values are made up
+    text = (
+        "Name,Test Person\nUnique Client Code,0000000000\n\n"
+        "Stock name,Symbol,ISIN,Type,Quantity,Value,Exchange,Exchange Order Id,Execution date and time,Order status\n"
+        "RELIANCE INDUSTRIES LTD,RELIANCE,INE002A01018,BUY,2,2569.80,NSE,11000001,15-01-2025 09:31 AM,Executed\n"
+        "TATA CONSULTANCY SERV LT,TCS,INE467B01029,BUY,1,4100,NSE,11000002,16-01-2025 10:02 AM,Cancelled\n"
+    )
+    result = parse(text)
+    (row,) = result["rows"]
+    assert row["txn"].symbol == "RELIANCE" and row["txn"].trade_date == date(2025, 1, 15) and row["txn"].amount == 2569.8
+    assert (row["isin"], row["name"], row["line"]) == ("INE002A01018", "RELIANCE INDUSTRIES LTD", 5)
+    assert "Cancelled" in result["errors"][0]["message"] and result["errors"][0]["line"] == 6
+
+
+def test_funds_are_known_by_name_when_there_is_no_symbol():
+    text = "Scheme Name,Transaction Type,Units,NAV,Amount,Date\n" \
+           "Parag Parikh Flexi Cap Fund Direct Growth,PURCHASE,10.5,95.24,1000,03 Mar 2025\n"
+    result = parse(text)
+    assert not result["errors"], result["errors"]
+    assert result["rows"][0]["txn"].symbol == "Parag Parikh Flexi Cap Fund Direct Growth"
+    assert result["rows"][0]["txn"].price == 95.24
+
+
+def test_series_suffixes_are_dropped_from_symbols():
+    result = parse("date,type,symbol,quantity,price\n2025-01-01,buy,reliance-eq,1,100\n2025-01-01,buy,TCS.NS,1,100\n")
+    assert [r["txn"].symbol for r in result["rows"]] == ["RELIANCE", "TCS"]
+
+
 def test_indian_number_and_date_formats():
     text = "Date,Action,Scrip,Qty,Rate,Amount,Charges\n15/01/2025,BUY,goldbees.ns,\"1,000\",₹62.50,,Rs. 12\n" \
            "01-Feb-2025,Dividend,GOLDBEES,,,\"₹1,23,456.50\",\n"

@@ -1,10 +1,10 @@
 """
-Integration test for the Phase 3 endpoints against the real Aurora database.
+Integration test for the ledger endpoints against the real Aurora database.
 
 Runs the FastAPI app in-process with sign-in replaced by a throwaway test
-user, exercises accounts, the ledger, CSV import, performance, the projection
-assumptions and the explorer, then deletes the test user (its accounts,
-positions and transactions go with it). No real user's data is touched.
+user, exercises accounts, the ledger, CSV import, performance and the projection
+assumptions, then deletes the test user (its accounts, positions and
+transactions go with it). No real user's data is touched.
 
     uv run test_ledger_api.py
 """
@@ -35,9 +35,6 @@ def main() -> None:
         run()
     finally:
         db.users.db.delete("users", "clerk_user_id = :id", {"id": USER})
-        # The import created a catalogue row for the made-up symbol
-        db.users.db.delete("instruments", "symbol = :symbol AND NOT EXISTS (SELECT 1 FROM positions WHERE symbol = :symbol)",
-                           {"symbol": "TESTNEWCO"})
         left = db.query_raw("SELECT COUNT(*) AS n FROM accounts WHERE clerk_user_id = :id",
                             [{"name": "id", "value": {"stringValue": USER}}])[0]["n"]
         print(f"\nCleaned up test user (accounts left: {left})")
@@ -81,14 +78,21 @@ def run() -> None:
     check("future dates are refused", r.status_code == 400, r.text)
 
     csv_text = client.get("/api/transactions/template").json()["csv"]
-    csv_text += "2026-05-04,sell,NIFTYBEES,3,275,,5,T-9,\n2026-05-04,buy,TESTNEWCO,2,100,,,T-10,\n"
+    csv_text += "2026-05-04,sell,NIFTYBEES,3,275,,5,T-9,\n2026-05-04,buy,ZZNOSUCHCO,2,100,,,T-10,\n"
     r = client.post("/api/transactions/import", json={"account_id": account, "csv": csv_text, "dry_run": True})
     preview = r.json()
-    check("import preview", r.status_code == 200 and len(preview["rows"]) == 5 and preview["new_symbols"] == ["TESTNEWCO"], r.text)
-    r = client.post("/api/transactions/import", json={"account_id": account, "csv": csv_text, "dry_run": False})
-    check("import records the rows", r.status_code == 200 and r.json()["imported"] == 5, r.text)
-    r = client.post("/api/transactions/import", json={"account_id": account, "csv": csv_text, "dry_run": False})
-    check("re-importing the same file records nothing", r.json()["imported"] == 0 and r.json()["duplicates"] == 5, r.text)
+    found = {i["key"]: i for i in preview["instruments"]}
+    check("import preview matches what it can and says what it can't", r.status_code == 200 and len(preview["rows"]) == 5
+          and found["NIFTYBEES"]["status"] == "matched" and found["ZZNOSUCHCO"]["status"] == "not_found", r.text)
+    matches = {"NIFTYBEES": found["NIFTYBEES"]["match"]["ref"]}
+    r = client.post("/api/transactions/import", json={"account_id": account, "csv": csv_text, "dry_run": False, "matches": matches})
+    check("nothing is recorded until every name is settled", r.status_code == 400 and "ZZNOSUCHCO" in r.json()["detail"], r.text)
+    matches["ZZNOSUCHCO"] = "skip"
+    import_body = {"account_id": account, "csv": csv_text, "dry_run": False, "matches": matches}
+    r = client.post("/api/transactions/import", json=import_body)
+    check("import records the settled rows", r.status_code == 200 and r.json()["imported"] == 4 and r.json()["skipped"] == 1, r.text)
+    r = client.post("/api/transactions/import", json=import_body)
+    check("re-importing the same file records nothing", r.json()["imported"] == 0 and r.json()["duplicates"] == 4, r.text)
 
     pos = db.positions.find_holding(account, "NIFTYBEES")
     check("quantity after opening 10 + template 100 + 20 - 3 + buy 5", abs(float(pos["quantity"]) - 132) < 1e-6, pos)
@@ -99,9 +103,8 @@ def run() -> None:
     if perf.get("available"):
         s = perf["summary"]
         check("XIRR shown after a year of history", s["xirr"] is not None and perf["period_days"] >= 365, s)
-        check("benchmark on the same flows", perf["benchmark"] and perf["benchmark"]["id"] in ("NIFTY50", "NIFTY50_TRI"), perf["benchmark"])
-        excluded = {e["symbol"]: e["reason"] for e in perf["coverage"]["excluded"]}
-        check("unpriced new symbol is left out and listed", excluded.get("TESTNEWCO") == "no_prices", perf["coverage"])
+        check("no index comparison", "benchmark" not in perf, list(perf))
+        check("holdings carry their names", perf["holdings"][0]["name"] == "Nippon India ETF Nifty BeES", perf["holdings"])
         check("chart rows", len(perf["series"]["rows"]) > 50, len(perf["series"]["rows"]))
 
     r = client.get("/api/projection/assumptions")
@@ -112,14 +115,8 @@ def run() -> None:
     r = client.put("/api/user", json={"date_of_birth": date.today().isoformat()})
     check("an impossible date of birth is refused", r.status_code == 400, r.text)
 
-    r = client.get("/api/market/deployment-history", params={"months": 6})
-    body = r.json()
-    check("explorer responds", r.status_code == 200, r.text[:300])
-    if body.get("available"):
-        check("explorer groups", body["groups"][0]["id"] == "all" and body["groups"][0]["n"] > 100, body["groups"][0])
-    else:
-        print("  (explorer table not computed yet; the market job writes it)")
-    check("explorer rejects other plan lengths", client.get("/api/market/deployment-history", params={"months": 5}).status_code == 400)
+    gone = [client.get(path).status_code for path in ("/api/market/context", "/api/market/history?chart=valuation", "/api/market/deployment-history")]
+    check("the market endpoints are gone", gone == [404, 404, 404], gone)
 
     buy_id = next(t["id"] for t in client.get("/api/transactions", params={"account_id": account}).json()["transactions"]
                   if t["txn_type"] == "buy" and t["cash_effect"] == -1310)

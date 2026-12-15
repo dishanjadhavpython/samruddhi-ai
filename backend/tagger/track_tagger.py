@@ -19,7 +19,7 @@ class TaggerLogTracker:
     """Continuously poll and display Tagger Lambda logs"""
 
     def __init__(self):
-        self.logs_client = boto3.client('logs', region_name='us-east-1')
+        self.logs_client = boto3.client('logs', region_name=os.getenv('DEFAULT_AWS_REGION'))
         self.log_group_name = f'/aws/lambda/{NAME_PREFIX}-tagger'
         self.running = True
         self.last_timestamp = None

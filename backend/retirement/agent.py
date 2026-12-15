@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 
 from agents.extensions.models.litellm_model import LitellmModel
 
+from src.catalogue import spoken_names
 from src.guardrails import NarrativeFacts
 from src.projection import ASSUMPTIONS, run_projection
 
@@ -88,6 +89,7 @@ def create_agent(
     allocation = calculate_asset_allocation(portfolio_data)
     sim = run_projection(portfolio_value, years_until_retirement, annual_contribution, target_income, allocation)
     classes = ASSUMPTIONS["classes"]
+    unclassified = 1 - sum(allocation.values()) if portfolio_value > 0 else 0.0
 
     def when(year: int) -> str:
         return f"Age {current_age + year}" if current_age is not None else f"Year {year}"
@@ -109,7 +111,7 @@ def create_agent(
 ## Current Situation
 - Portfolio value: ₹{portfolio_value:,.0f}
 - Asset allocation: {", ".join(f"{k.replace('_', ' ').title()}: {v:.0%}" for k, v in allocation.items() if v > 0) or "no holdings priced"}
-- Years to retirement: {years_until_retirement}
+{f"- Not classified yet: {unclassified:.0%}, which the simulation treats like the rest of the mix" + chr(10) if unclassified > 0.005 else ""}- Years to retirement: {years_until_retirement}
 - Target annual income: ₹{target_income:,.0f} (grows {ASSUMPTIONS["inflation"]:.0%} a year for inflation)
 {age_line}
 {contribution_line}
@@ -172,12 +174,12 @@ These are simulations, not forecasts. Describe them; do not tell the user what t
         + [p["p50"] for p in milestones],
         percents=[sim["success_rate"], 100.0, ASSUMPTIONS["inflation"] * 100, ASSUMPTIONS["withdrawal_rate"] * 100]
         + [c[k] * 100 for c in classes.values() for k in ("mean", "std")]
-        + [v * 100 for v in allocation.values()],
+        + [v * 100 for v in (*allocation.values(), unclassified)],
         securities=[
             name
             for account in portfolio_data.get("accounts", [])
             for position in account.get("positions", [])
-            for name in (position.get("symbol", ""), position.get("instrument", {}).get("name", ""))
+            for name in spoken_names(position.get("symbol") or "", position.get("instrument", {}).get("name"))
         ],
     )
 

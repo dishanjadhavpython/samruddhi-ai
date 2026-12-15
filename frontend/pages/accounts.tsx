@@ -18,8 +18,8 @@ const PRESETS: { name: string; purpose: string; type: AccountType }[] = [
   { name: "EPF", purpose: "Employees' Provident Fund", type: "epf" },
   { name: "PPF", purpose: "Public Provident Fund, 15-year lock-in", type: "ppf" },
   { name: "NPS Tier I", purpose: "National Pension System", type: "nps" },
-  { name: "Demat", purpose: "Brokerage account for ETFs and stocks", type: "demat" },
-  { name: "Mutual funds", purpose: "SIPs and lump-sum funds", type: "mutual_fund" },
+  { name: "Demat", purpose: "Brokerage account for shares and ETFs", type: "demat" },
+  { name: "Mutual funds", purpose: "SIPs and other fund investments", type: "mutual_fund" },
 ];
 
 const emptyForm: { name: string; purpose: string; cash: string; type: AccountType } = { name: "", purpose: "", cash: "", type: "other" };
@@ -293,7 +293,7 @@ export default function Accounts() {
           <Field label="Account name" htmlFor="acc-name" error={formError}>
             <input id="acc-name" className="sm-field" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="EPF, PPF, Demat…" />
           </Field>
-          <Field label="Account type" htmlFor="acc-type" hint="Only cash in demat accounts counts as cash waiting to be invested.">
+          <Field label="Account type" htmlFor="acc-type">
             <select id="acc-type" className="sm-field" value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value as AccountType })}>
               {ACCOUNT_TYPES.map((t) => (
                 <option key={t.value} value={t.value}>

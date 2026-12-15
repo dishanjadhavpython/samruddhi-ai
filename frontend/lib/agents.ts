@@ -31,7 +31,7 @@ export const AGENTS: Record<AgentId, AgentInfo> = {
   tagger: {
     id: "tagger",
     name: "Tagger",
-    job: "Classifies any instrument it hasn't seen before by asset class, region and sector.",
+    job: "Works out the asset class, region and sector of ETFs and mixed funds it hasn't seen before.",
     runtime: "Lambda",
     mode: "Structured output",
     writes: "Instrument catalogue",
@@ -40,7 +40,7 @@ export const AGENTS: Record<AgentId, AgentInfo> = {
   reporter: {
     id: "reporter",
     name: "Reporter",
-    job: "Writes the portfolio review, pulling market context from the knowledge base.",
+    job: "Writes the portfolio review, citing dated research from the knowledge base when there is some.",
     runtime: "Lambda",
     mode: "Tool calling · RAG",
     writes: "Report",
@@ -67,7 +67,7 @@ export const AGENTS: Record<AgentId, AgentInfo> = {
   researcher: {
     id: "researcher",
     name: "Researcher",
-    job: "Browses the web for market news and files it into the knowledge base.",
+    job: "Browses public sources for company and economy news and files dated notes into the knowledge base.",
     runtime: "Container Lambda · scheduled",
     mode: "Web browsing (MCP)",
     writes: "Knowledge base",
@@ -115,7 +115,6 @@ export interface Job {
     agent?: string;
     kb_status?: string;
     citations?: ReportCitation[];
-    market?: { available?: boolean; context_allowed?: boolean; reason?: string | null; as_of?: string | null; zone_label?: string | null } | null;
     checks?: { attempts: number; outcome: "passed" | "fallback" };
   } | null;
   charts_payload?: Record<string, ChartSpec> | null;
@@ -222,6 +221,7 @@ export function stagesFor(job: Job | null): Record<FlowNodeId, StageState> {
 
   const out = outputsOf(job);
   const anyOutput = out.report || out.charts || out.retirement;
+  const noResearch = (job.report_payload?.kb_status ?? job.summary?.kbStatus) === "not_configured";
   const specialist = (done: boolean): StageState => {
     if (done) return "done";
     if (job.status === "running") return "working";
@@ -241,7 +241,7 @@ export function stagesFor(job: Job | null): Record<FlowNodeId, StageState> {
     charter: specialist(out.charts),
     retirement: specialist(out.retirement),
     results: job.status === "completed" ? "done" : anyOutput ? "working" : job.status === "failed" ? "failed" : "queued",
-    knowledge: out.report ? "done" : job.status === "running" ? "working" : "idle",
+    knowledge: noResearch ? "skipped" : out.report ? "done" : job.status === "running" ? "working" : "idle",
   };
   return stages;
 }

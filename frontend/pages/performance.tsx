@@ -8,6 +8,7 @@ import { Card, EmptyState, LinkButton, Money, PageHeader, Segmented, Skeleton } 
 import { formatINRCompact, formatNumberIN } from "../lib/currency";
 import { formatSignedPct } from "../lib/format";
 import { useApi } from "../lib/http";
+import { companyHref, labelOf, shortLabelOf } from "../lib/instruments";
 import { usePortfolio } from "../lib/portfolio-context";
 
 type RangeKey = "1m" | "3m" | "6m" | "1y" | "3y" | "all";
@@ -23,6 +24,7 @@ const RANGES: { value: RangeKey; label: string }[] = [
 
 interface HoldingPerformance {
   symbol: string;
+  name: string | null;
   quantity: number;
   avg_cost: number | null;
   cost_basis: number;
@@ -54,20 +56,19 @@ interface Performance {
     xirr: number | null;
     xirr_min_days: number;
   };
-  benchmark: { id: string; label: string; note: string; as_of: string; value: number; gain: number; abs_return_pct: number | null; xirr: number | null } | null;
-  series: { fields: string[]; rows: [string, number | null, number | null, number | null][] };
+  series: { fields: string[]; rows: [string, number | null, number | null][] };
   holdings: HoldingPerformance[];
   coverage: {
     holdings_total: number;
     holdings_measured: number;
-    excluded: { symbol: string; reason: "unknown_cost" | "no_prices" }[];
+    excluded: { symbol: string; name: string | null; reason: "unknown_cost" | "no_prices" }[];
     opening_estimates: string[];
     chart_from: string | null;
   };
   disclaimer: string;
 }
 
-const COLORS = { value: "var(--series-1)", benchmark: "var(--series-2)", invested: "var(--axis)" };
+const COLORS = { value: "var(--series-1)", invested: "var(--axis)" };
 
 const fmtDate = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
 const pctOrDash = (v: number | null | undefined, digits = 1) => (v == null ? "—" : formatSignedPct(v * 100, digits));
@@ -100,8 +101,8 @@ function timeAxis(min: number, max: number) {
   };
 }
 
-function PerformanceChart({ rows, benchmarkLabel }: { rows: Performance["series"]["rows"]; benchmarkLabel: string | null }) {
-  const data = useMemo(() => rows.map(([d, value, invested, benchmark]) => ({ d, ts: Date.parse(d), value, invested, benchmark })), [rows]);
+function PerformanceChart({ rows }: { rows: Performance["series"]["rows"] }) {
+  const data = useMemo(() => rows.map(([d, value, invested]) => ({ d, ts: Date.parse(d), value, invested })), [rows]);
   if (data.length < 2) return <p className="text-[13px] text-muted">Not enough price history in this range for a chart yet.</p>;
   const axis = timeAxis(data[0].ts, data[data.length - 1].ts);
   return (
@@ -121,7 +122,6 @@ function PerformanceChart({ rows, benchmarkLabel }: { rows: Performance["series"
                   title={fmtDate(p.d)}
                   rows={[
                     { color: COLORS.value, label: "Your holdings", value: p.value != null ? formatINRCompact(p.value) : "—" },
-                    ...(benchmarkLabel ? [{ color: COLORS.benchmark, label: "Nifty 50, same cash flows", value: p.benchmark != null ? formatINRCompact(p.benchmark) : "—" }] : []),
                     { color: COLORS.invested, label: "Cost of what you hold", value: p.invested != null ? formatINRCompact(p.invested) : "—" },
                   ]}
                 />
@@ -129,7 +129,6 @@ function PerformanceChart({ rows, benchmarkLabel }: { rows: Performance["series"
             }}
           />
           <Line dataKey="invested" type="stepAfter" stroke={COLORS.invested} strokeWidth={1.5} strokeDasharray="4 4" dot={false} isAnimationActive={false} />
-          {benchmarkLabel && <Line dataKey="benchmark" type="monotone" stroke={COLORS.benchmark} strokeWidth={2} dot={false} isAnimationActive={false} />}
           <Line dataKey="value" type="monotone" stroke={COLORS.value} strokeWidth={2} dot={false} isAnimationActive={false} />
         </ComposedChart>
       </ResponsiveContainer>
@@ -137,17 +136,12 @@ function PerformanceChart({ rows, benchmarkLabel }: { rows: Performance["series"
   );
 }
 
-function Legend({ showBenchmark }: { showBenchmark: boolean }) {
+function Legend() {
   return (
     <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5 text-[12.5px] text-muted">
       <span className="flex items-center gap-1.5">
         <span className="h-0.5 w-4 rounded" style={{ background: COLORS.value }} /> Your holdings
       </span>
-      {showBenchmark && (
-        <span className="flex items-center gap-1.5">
-          <span className="h-0.5 w-4 rounded" style={{ background: COLORS.benchmark }} /> Nifty 50, same cash flows
-        </span>
-      )}
       <span className="flex items-center gap-1.5">
         <span className="h-0 w-4 border-t-[1.5px] border-dashed" style={{ borderColor: COLORS.invested }} /> Cost of what you hold
       </span>
@@ -191,7 +185,11 @@ export default function PerformancePage() {
 
   const accountFor = (symbol: string) => accounts.find((a) => a.positions.some((p) => p.symbol === symbol))?.id;
   const s = data?.available ? data.summary : null;
-  const b = data?.available ? data.benchmark : null;
+  const nameOf = (symbol: string) => {
+    const known = [...(data?.holdings ?? []), ...(data?.coverage?.excluded ?? [])].find((h) => h.symbol === symbol);
+    return shortLabelOf({ symbol, name: known?.name ?? accounts.flatMap((a) => a.positions).find((p) => p.symbol === symbol)?.instrument?.name });
+  };
+  const refOf = (symbol: string) => accounts.flatMap((a) => a.positions).find((p) => p.symbol === symbol)?.instrument?.ref;
   const underAYear = data?.available ? data.period_days < data.summary.xirr_min_days : false;
 
   return (
@@ -252,19 +250,19 @@ export default function PerformancePage() {
               }
             />
             <Figure
-              label="Nifty 50, same cash flows"
-              value={b ? (underAYear ? pctOrDash(b.abs_return_pct) : pctOrDash(b.xirr)) : "—"}
-              hint={b ? <>Would be worth <Money value={b.value} compact /> today. {b.note}</> : "No index history covers your first transaction yet."}
+              label="Already received"
+              value={<Money value={s.paid_out} compact />}
+              hint={<>From sales and dividends, including <Money value={s.dividends} compact /> of dividends</>}
             />
           </div>
 
           <Card
             className="mt-4"
             title="Value over time"
-            subtitle={data.coverage.chart_from ? `From ${fmtDate(data.coverage.chart_from)}, the first day with prices for every holding measured` : undefined}
+            subtitle={data.coverage.chart_from ? `From ${fmtDate(data.coverage.chart_from)}, at each day's close` : undefined}
           >
-            <PerformanceChart rows={data.series.rows} benchmarkLabel={b ? b.label : null} />
-            <Legend showBenchmark={Boolean(b)} />
+            <PerformanceChart rows={data.series.rows} />
+            <Legend />
           </Card>
 
           <section className="sm-card mt-4 overflow-hidden">
@@ -289,7 +287,15 @@ export default function PerformancePage() {
                 <tbody>
                   {data.holdings.map((h) => (
                     <tr key={h.symbol} className="border-b border-line last:border-0">
-                      <td className="px-5 py-3 font-semibold text-ink">{h.symbol}</td>
+                      <td className="max-w-[260px] truncate px-5 py-3 font-semibold text-ink" title={h.name ?? undefined}>
+                        {refOf(h.symbol) ? (
+                          <Link href={companyHref(refOf(h.symbol)!)} className="hover:underline">
+                            {labelOf(h)}
+                          </Link>
+                        ) : (
+                          labelOf(h)
+                        )}
+                      </td>
                       <td className="tabular px-3 py-3 text-right text-ink-2">{formatNumberIN(h.quantity, h.quantity % 1 ? 2 : 0)}</td>
                       <td className="tabular px-3 py-3 text-right text-ink-2">{h.avg_cost != null ? <Money value={h.avg_cost} decimals={2} /> : "—"}</td>
                       <td className="tabular px-3 py-3 text-right text-ink-2">
@@ -314,8 +320,8 @@ export default function PerformancePage() {
             <div className="mt-4 space-y-2">
               {data.coverage.opening_estimates.length > 0 && (
                 <p className="rounded-xl bg-accent-soft px-4 py-3 text-[13px] leading-6 text-ink">
-                  {listOf(data.coverage.opening_estimates)} {data.coverage.opening_estimates.length === 1 ? "is" : "are"} measured from the day you entered{" "}
-                  {data.coverage.opening_estimates.length === 1 ? "it" : "them"}, at that day&apos;s close. To measure from when you actually bought, edit the opening
+                  {listOf(data.coverage.opening_estimates.map(nameOf))} {data.coverage.opening_estimates.length === 1 ? "is" : "are"} measured from the day you entered{" "}
+                  {data.coverage.opening_estimates.length === 1 ? "it" : "them"}, at that day&apos;s price. To measure from when you actually bought, edit the opening
                   balance on the{" "}
                   {data.coverage.opening_estimates.length === 1 && accountFor(data.coverage.opening_estimates[0]) ? (
                     <Link href={`/accounts/${accountFor(data.coverage.opening_estimates[0])}`} className="font-semibold underline decoration-accent decoration-2 underline-offset-4">
@@ -331,10 +337,10 @@ export default function PerformancePage() {
               )}
               {data.coverage.excluded.map((e) => (
                 <p key={e.symbol} className="rounded-xl bg-sunken px-4 py-3 text-[13px] leading-6 text-ink-2">
-                  <span className="font-semibold text-ink">{e.symbol}</span>{" "}
+                  <span className="font-semibold text-ink">{nameOf(e.symbol)}</span>{" "}
                   {e.reason === "unknown_cost"
                     ? "is left out: its opening balance has no purchase price. Add one on its account page."
-                    : "is left out: the app has no price history for it yet."}
+                    : "is left out: the app has no price for it yet."}
                 </p>
               ))}
             </div>

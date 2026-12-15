@@ -2,11 +2,16 @@
  * How fresh a price is, in words people can check: every price shows when it
  * was the price, where it came from and how delayed it is
  * (plans/realtime-market-intelligence.md, section 4.3). Pure functions over
- * the instrument's price_* fields, which only backend/pricer writes.
+ * the instrument's price_* fields, which only backend/pricer writes (and, for
+ * their own assets, the owner).
  */
+import { formatCurrency } from "./currency";
 import { parseServerDate } from "./format";
+import type { LiveQuote } from "./market";
+
 /** The price fields any priced thing carries (an Instrument, or a catalogue row from /api/instruments). */
 export interface PriceFields {
+  /** In rupees, whatever the listing's own currency */
   current_price: number | null;
   prev_close?: number | null;
   price_as_of?: string | null;
@@ -14,6 +19,10 @@ export interface PriceFields {
   price_status?: string | null;
   /** Minutes the price is held back (15 during the session); set by live snapshot prices */
   price_delay_minutes?: number | null;
+  /** The listing's own currency, its price in that currency and the rate used to convert it */
+  currency?: string | null;
+  native_price?: number | null;
+  fx_rate?: number | null;
 }
 
 /** The pricer shows exchange prices at least this late during the session (backend/database/src/market_live.py) */
@@ -47,6 +56,23 @@ function sameIstDay(a: Date, b: Date): boolean {
   return istDate(a, true) === istDate(b, true);
 }
 
+/**
+ * The trading day a foreign close belongs to. Every market the app covers
+ * closes before midnight UTC on its own date, while a US close is already the
+ * next morning in India, so the UTC date is the exchange's date.
+ */
+function closeDate(value: Date): string {
+  return value.toLocaleDateString("en-IN", { timeZone: "UTC", day: "numeric", month: "short" });
+}
+
+export const isForeign = (inst: PriceFields | null | undefined): boolean => Boolean(inst?.currency && inst.currency !== "INR");
+
+/** "$333.94 at ₹92.17" for a price converted from another currency, or null */
+export function nativeQuote(inst: PriceFields | null | undefined): string | null {
+  if (!inst || !isForeign(inst) || inst.native_price == null || inst.fx_rate == null) return null;
+  return `${formatCurrency(inst.native_price, inst.currency!)} at ${formatCurrency(inst.fx_rate, "INR")}`;
+}
+
 export function freshnessOf(inst: PriceFields | null | undefined, now: Date = new Date()): Freshness {
   if (!inst || inst.current_price == null || inst.price_status === "missing") {
     return { label: "No price yet", source: "", detail: "No price has been fetched for this holding yet, so it counts as ₹0.", tone: "bad", stale: true };
@@ -62,14 +88,28 @@ export function freshnessOf(inst: PriceFields | null | undefined, now: Date = ne
   }
 
   const asOf = inst.price_as_of ? parseServerDate(inst.price_as_of) : null;
-  const when = asOf
-    ? inst.price_source === "amfi"
+  if (inst.price_source === "owner") {
+    return {
+      label: `Your value, ${asOf ? istDate(asOf, asOf.getFullYear() !== now.getFullYear()) : "no date"}`,
+      source: "",
+      detail: "You entered this value. It changes only when you update it.",
+      tone: "muted",
+      stale: false,
+    };
+  }
+
+  const foreign = isForeign(inst);
+  const quote = nativeQuote(inst);
+  const when = !asOf
+    ? "time unknown"
+    : inst.price_source === "amfi"
       ? `NAV of ${istDate(asOf)}`
-      : sameIstDay(asOf, now)
-        ? `Today, ${istTime(asOf)} IST`
-        : `${istDate(asOf)}, ${istTime(asOf)} IST`
-    : "time unknown";
-  const closing = asOf ? istTime(asOf) === "3:30 pm" : false;
+      : foreign
+        ? `${quote ? `${quote}, ` : ""}close of ${closeDate(asOf)}`
+        : sameIstDay(asOf, now)
+          ? `Today, ${istTime(asOf)} IST`
+          : `${istDate(asOf)}, ${istTime(asOf)} IST`;
+  const closing = foreign || (asOf ? istTime(asOf) === "3:30 pm" : false);
   const delay = inst.price_delay_minutes ?? EXCHANGE_DELAY_MINUTES;
   const source =
     inst.price_source === "amfi"
@@ -89,7 +129,7 @@ export function freshnessOf(inst: PriceFields | null | undefined, now: Date = ne
   }
   if (inst.price_status === "stale") {
     return {
-      label: `Last updated ${asOf ? istDate(asOf) : "a while ago"}`,
+      label: `Last updated ${asOf ? (foreign ? closeDate(asOf) : istDate(asOf)) : "a while ago"}`,
       source,
       detail: "This price hasn't been refreshed for more than four days, so it may be out of date.",
       tone: "warn",
@@ -99,10 +139,31 @@ export function freshnessOf(inst: PriceFields | null | undefined, now: Date = ne
   const detail =
     inst.price_source === "amfi"
       ? "Mutual funds have one official price a day, the NAV, published by AMFI in the evening."
-      : closing
-        ? "Closing price on NSE from Yahoo Finance (demo data)."
-        : `Price on NSE from Yahoo Finance (demo data), shown at least ${delay} minutes after it traded. It is not a live quote.`;
+      : foreign
+        ? "The day's closing price from Yahoo Finance (demo data), converted to rupees at that day's exchange rate."
+        : closing
+          ? "The day's closing price from Yahoo Finance (demo data)."
+          : `From Yahoo Finance (demo data), shown at least ${delay} minutes after it traded. It is not a live quote.`;
   return { label: when, source, detail, tone: "good", stale: false };
+}
+
+/**
+ * A stored price with a newer delayed one from GET /api/market/snapshot over
+ * it. A stored price that is newer, or held for checking, is kept.
+ */
+export function withQuote<T extends PriceFields>(inst: T, quote: LiveQuote | undefined): T {
+  if (!quote || inst.price_status === "held") return inst;
+  const stored = inst.price_as_of ? parseServerDate(inst.price_as_of).getTime() : 0;
+  if (Date.parse(quote.as_of) < stored) return inst;
+  return {
+    ...inst,
+    current_price: quote.price,
+    prev_close: quote.prev_close ?? inst.prev_close,
+    price_as_of: quote.as_of,
+    price_source: quote.source,
+    price_status: "ok",
+    price_delay_minutes: quote.delay_minutes,
+  };
 }
 
 export interface DayChange {
@@ -118,11 +179,11 @@ export function dayChangeOf(inst: PriceFields | null | undefined): DayChange | n
   return { abs, pct: (abs / inst.prev_close) * 100 };
 }
 
-/** The newest exchange-price time across holdings, for "Prices as of …" headers. */
+/** The newest Indian exchange-price time across holdings, for "Prices as of …" headers. */
 export function latestExchangeAsOf(instruments: (PriceFields | null | undefined)[]): Date | null {
   let latest: Date | null = null;
   for (const inst of instruments) {
-    if (!inst?.price_as_of || inst.price_source !== "yahoo") continue;
+    if (!inst?.price_as_of || inst.price_source !== "yahoo" || isForeign(inst)) continue;
     const at = parseServerDate(inst.price_as_of);
     if (!latest || at > latest) latest = at;
   }

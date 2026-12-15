@@ -49,14 +49,6 @@
   --grid: #ececf0;
   --axis: #c9c9d1;
 
-  /* Valuation zones: one hue, pale (much cheaper) to deep (much pricier).
-     Magnitude only — never green/red — and always shown with the zone's label. */
-  --zone-1: #fbe7a8;
-  --zone-2: #f7cc4f;
-  --zone-3: #e0a400;
-  --zone-4: #a87400;
-  --zone-5: #6b4700;
-
   --shadow-card: 0 1px 2px rgba(20, 20, 30, 0.04), 0 10px 30px -18px rgba(20, 20, 30, 0.18);
   --shadow-pop: 0 24px 60px -20px rgba(20, 20, 30, 0.35), 0 2px 6px rgba(20, 20, 30, 0.06);
 
@@ -107,13 +99,6 @@ html[data-theme="dark"] {
   --series-cash: #6b6b75;
   --grid: #25252a;
   --axis: #3a3a41;
-
-  /* On dark, higher magnitude is brighter */
-  --zone-1: #4a3b12;
-  --zone-2: #7a5d0e;
-  --zone-3: #b38600;
-  --zone-4: #e3aa12;
-  --zone-5: #ffd35c;
 
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
   --shadow-pop: 0 30px 80px -20px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(255, 255, 255, 0.06);

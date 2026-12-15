@@ -32,13 +32,3 @@ output "setup_instructions" {
       aws logs tail /aws/lambda/${aws_lambda_function.market_eod.function_name} --follow
   EOT
 }
-
-output "market_latest_table" {
-  description = "DynamoDB table the pricer writes and /api/market/snapshot reads"
-  value       = aws_dynamodb_table.market_latest.name
-}
-
-output "market_intraday_table" {
-  description = "DynamoDB table of 5-minute points (7-day TTL)"
-  value       = aws_dynamodb_table.market_intraday.name
-}

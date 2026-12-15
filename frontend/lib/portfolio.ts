@@ -4,24 +4,29 @@
  * positions and instrument metadata — no invented market data.
  */
 
-import { parseServerDate } from "./format";
+import { labelOf, sublabelOf } from "./instruments";
 import type { LiveQuote } from "./market";
+import { PriceFields, withQuote } from "./pricing";
 
-export interface Instrument {
+export interface Instrument extends PriceFields {
   symbol: string;
+  /** The catalogue ref (yahoo:RELIANCE.NS), for the company page */
+  ref: string;
   name: string;
   instrument_type: string;
-  current_price: number | null;
+  /** Industry, fund category or kind of own asset */
+  category: string | null;
+  /** seed | market | amfi | ai | owner | pending: who decided the allocations */
+  classified_by: string | null;
   /** Previous session's close (or previous NAV), for day change */
   prev_close: number | null;
   /** When current_price was the price; ISO string from the server */
   price_as_of: string | null;
-  /** yahoo | amfi | seed */
+  /** yahoo | amfi | owner | seed */
   price_source: string | null;
   /** ok | stale | missing | held */
   price_status: string | null;
-  /** Set when a live snapshot price replaced the stored one */
-  price_delay_minutes?: number | null;
+  currency: string;
   allocation_asset_class: Record<string, number>;
   allocation_regions: Record<string, number>;
   allocation_sectors: Record<string, number>;
@@ -86,6 +91,9 @@ export interface UserProfile {
 export interface Holding {
   symbol: string;
   name: string;
+  /** What to call it on screen, and the line under that (lib/instruments.ts) */
+  label: string;
+  sublabel: string;
   type: string;
   quantity: number;
   price: number | null;
@@ -170,10 +178,17 @@ const toMap = (value: unknown): Record<string, number> => {
 export function normalizeInstrument(raw: unknown): Instrument | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
+  const symbol = String(r.symbol ?? "");
   return {
-    symbol: String(r.symbol ?? ""),
+    symbol,
+    ref: symbol.startsWith("OWN-") ? `own:${symbol}` : r.amfi_scheme_code ? `amfi:${r.amfi_scheme_code}` : `yahoo:${r.yahoo_ticker}`,
     name: String(r.name ?? r.symbol ?? ""),
     instrument_type: String(r.instrument_type ?? ""),
+    category: r.category ? String(r.category) : null,
+    classified_by: r.classified_by ? String(r.classified_by) : null,
+    currency: r.currency ? String(r.currency) : "INR",
+    native_price: toNumOrNull(r.native_price),
+    fx_rate: toNumOrNull(r.fx_rate),
     current_price: toNumOrNull(r.current_price),
     prev_close: toNumOrNull(r.prev_close),
     price_as_of: r.price_as_of ? String(r.price_as_of) : null,
@@ -225,7 +240,8 @@ export function normalizeUser(raw: unknown): UserProfile {
   }
   return {
     clerk_user_id: String(r.clerk_user_id ?? ""),
-    display_name: String(r.display_name ?? ""),
+    // The server's stand-in when a sign-in carries no name
+    display_name: r.display_name === "New User" ? "" : String(r.display_name ?? ""),
     years_until_retirement: toNum(r.years_until_retirement),
     target_retirement_income: toNum(r.target_retirement_income),
     asset_class_targets: toMap(r.asset_class_targets),
@@ -245,17 +261,6 @@ export function ageFrom(dateOfBirth: string | null, today = new Date()): number 
   if (!y || !m || !d) return null;
   const before = today.getMonth() + 1 < m || (today.getMonth() + 1 === m && today.getDate() < d);
   return today.getFullYear() - y - (before ? 1 : 0);
-}
-
-/** The horizon that gates market-timing context (plan principle 7) */
-export function investmentHorizon(user: UserProfile | null): number | null {
-  if (!user) return null;
-  return user.horizon_years ?? (user.years_until_retirement || null);
-}
-
-/** Cash sitting in demat accounts: the only cash the explorer treats as idle */
-export function dematCash(accounts: Account[]): number {
-  return accounts.filter((a) => a.account_type === "demat").reduce((sum, a) => sum + a.cash_balance, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -281,32 +286,16 @@ const dominantKey = (map: Record<string, number>, fallback: string) => {
 
 /**
  * Holdings with newer delayed prices from GET /api/market/snapshot applied, so
- * an open tab stays current without reloading the portfolio from Aurora. A
- * stored price that is as new or newer (or held for checking) is kept.
+ * an open tab stays current without reloading the portfolio from Aurora.
  */
 export function withLiveQuotes(accounts: Account[], quotes: Record<string, LiveQuote>): Account[] {
   if (!Object.keys(quotes).length) return accounts;
   return accounts.map((account) => ({
     ...account,
     positions: account.positions.map((position) => {
-      const quote = quotes[position.symbol];
-      const inst = position.instrument;
-      if (!quote || !inst || inst.price_status === "held") return position;
-      const stored = inst.price_as_of ? parseServerDate(inst.price_as_of).getTime() : 0;
-      if (Date.parse(quote.as_of) < stored) return position;
-      return {
-        ...position,
-        price: quote.price,
-        instrument: {
-          ...inst,
-          current_price: quote.price,
-          prev_close: quote.prev_close ?? inst.prev_close,
-          price_as_of: quote.as_of,
-          price_source: quote.source,
-          price_status: "ok",
-          price_delay_minutes: quote.delay_minutes,
-        },
-      };
+      const stored = position.instrument;
+      const instrument = stored && withQuote(stored, quotes[position.symbol]);
+      return instrument === stored ? position : { ...position, price: instrument!.current_price, instrument };
     }),
   }));
 }
@@ -365,9 +354,12 @@ export function computeMetrics(accounts: Account[]): PortfolioMetrics {
         existing.value += value;
         existing.accounts.push({ id: account.id, name: account.account_name, quantity: position.quantity, value });
       } else {
+        const named = inst ?? { symbol: position.symbol, name: position.symbol };
         holdingsBySymbol.set(position.symbol, {
           symbol: position.symbol,
           name: inst?.name || position.symbol,
+          label: labelOf(named),
+          sublabel: sublabelOf(named),
           type: inst?.instrument_type || "",
           quantity: position.quantity,
           price: position.price,

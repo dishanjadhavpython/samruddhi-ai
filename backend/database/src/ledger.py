@@ -68,7 +68,8 @@ def _move_cash(db, account_id: str, delta: float, what: str) -> None:
 
 
 def add(db, account_id: str, txn: Txn, *, update_cash: bool = False, source: str = "manual",
-        external_ref: Optional[str] = None, note: Optional[str] = None) -> Optional[str]:
+        external_ref: Optional[str] = None, note: Optional[str] = None,
+        native_price: Optional[float] = None, fx_rate: Optional[float] = None) -> Optional[str]:
     """Record one transaction. Returns its id, or None if external_ref was already imported."""
     validate(txn)
     if txn.symbol:
@@ -80,6 +81,7 @@ def add(db, account_id: str, txn: Txn, *, update_cash: bool = False, source: str
             "txn_type": txn.txn_type, "trade_date": txn.trade_date, "symbol": txn.symbol,
             "quantity": txn.quantity if txn.symbol else None, "price": txn.price, "amount": txn.amount,
             "fees": txn.fees, "cash_effect": effect, "source": source, "external_ref": external_ref, "note": note,
+            "native_price": native_price, "fx_rate": fx_rate,
         })
     except Exception:
         _move_cash(db, account_id, -effect, "Undoing the cash change")
@@ -144,6 +146,7 @@ def import_rows(db, account_id: str, rows: List[Dict], *, update_cash: bool = Fa
                 "quantity": r["txn"].quantity if r["txn"].symbol else None, "price": r["txn"].price,
                 "amount": r["txn"].amount, "fees": r["txn"].fees, "cash_effect": effect, "source": source,
                 "external_ref": r["external_ref"], "note": r.get("note"),
+                "native_price": r.get("native_price"), "fx_rate": r.get("fx_rate"),
             }
             for r, effect in zip(accepted, effects)
         ])
@@ -179,6 +182,9 @@ def edit(db, row: Dict, changes: Dict) -> None:
     for key in EDITABLE:
         if key in changes:
             fields[key] = changes[key]
+    if "price" in changes:
+        # The new price is in rupees, so the foreign price and rate it came from no longer apply
+        fields["native_price"] = fields["fx_rate"] = None
     # A system-written opening balance the user has corrected is theirs now
     if row.get("source") == "system":
         fields["source"] = "manual"
@@ -223,8 +229,17 @@ def opening_price(db, symbol: str, day: date) -> Optional[float]:
     return float(price) if price not in (None, "") and float(price) > 0 else None
 
 
-OPENING_NOTE = ("Opening balance from the holding you entered, valued at that day's close. "
+OPENING_NOTE = ("Opening balance from the holding you entered, valued at its price that day. "
                 "Change the date and price if you know when and at what price you bought.")
+
+
+def refresh_estimates(db, symbol: str) -> None:
+    """Revalue the opening balances this app estimated for an own asset, after its owner corrects a value."""
+    for row in db.transactions.estimated_openings(symbol):
+        price = opening_price(db, symbol, to_txn(row).trade_date)
+        if price != (float(row["price"]) if row.get("price") is not None else None):
+            db.transactions.update_row(row["id"], _db_values({"price": price}))
+            sync_position(db, row["account_id"], symbol)
 
 
 def set_quantity(db, account_id: str, symbol: str, quantity: float, day: Optional[date] = None) -> None:
@@ -239,7 +254,7 @@ def set_quantity(db, account_id: str, symbol: str, quantity: float, day: Optiona
     history = [r for r in rows if r["txn_type"] != "opening_balance"]
     if history:
         raise LedgerConflict(
-            f"{symbol} has recorded transactions in this account, so its quantity comes from them. "
+            "This holding has recorded transactions in this account, so its quantity comes from them. "
             "Record a buy or sell to change it."
         )
     opening = [r for r in rows if r["txn_type"] == "opening_balance"]

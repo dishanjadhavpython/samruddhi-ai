@@ -19,11 +19,9 @@ from src.returns import (
     LedgerError,
     Series,
     Txn,
-    benchmark_path,
     cash_effect,
     holding_flows,
     replay,
-    same_flows_benchmark,
     validate,
     value_history,
     xirr,
@@ -166,26 +164,6 @@ def test_holding_flows_leave_out_cash_rows():
     flows = holding_flows([buy(0, "X", 10, 100, fees=1), Txn("deposit", days(0), amount=5000), sell(9, "X", 5, 120),
                            Txn("dividend", days(20), "X", amount=12)])
     assert flows == [(days(0), -1001), (days(9), 600), (days(20), 12)]
-
-
-def test_benchmark_that_matches_the_holding_has_the_same_xirr():
-    # One buy of an index fund that tracks the index exactly
-    index = Series.of([(days(0), 100.0), (days(200), 120.0), (days(400), 130.0)])
-    flows = [(days(0), -10000.0)]
-    bench = same_flows_benchmark(flows, index, days(400))
-    assert abs(bench["value"] - 13000) < 1e-6
-    assert abs(bench["xirr"] - xirr(flows + [(days(400), 13000.0)])) < 1e-12
-
-
-def test_benchmark_needs_index_cover_for_every_flow():
-    index = Series.of([(days(100), 100.0)])
-    assert same_flows_benchmark([(days(0), -1000.0)], index, days(200)) is None
-
-
-def test_benchmark_path_follows_flows():
-    index = Series.of([(days(0), 100.0), (days(1), 110.0), (days(2), 121.0)])
-    path = benchmark_path([(days(1), -1100.0)], index, [days(0), days(1), days(2)])
-    assert path[0] is None and abs(path[1] - 1100) < 1e-9 and abs(path[2] - 1210) < 1e-9
 
 
 def test_value_history():

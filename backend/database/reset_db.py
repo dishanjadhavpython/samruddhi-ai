@@ -19,6 +19,9 @@ def drop_all_tables(db: DataAPIClient):
     
     # Order matters due to foreign key constraints
     tables_to_drop = [
+        'watchlist',
+        'transactions',
+        'fund_schemes',
         'portfolio_snapshots',
         'price_bars_daily',
         'market_signals',
@@ -122,7 +125,7 @@ def create_test_data(db_models: Database):
         positions = [
             ('NIFTYBEES', Decimal('100')),   # Nifty 50 broad market equity
             ('ITBEES', Decimal('50')),       # IT sector equity
-            ('HDFCLIQF', Decimal('200')),    # Fixed income / liquid fund
+            ('MF119091', Decimal('200')),    # Fixed income / liquid fund
             ('JUNIORBEES', Decimal('150')),  # Nifty Next 50 equity
             ('GOLDBEES', Decimal('25')),     # Gold commodity
         ]
@@ -192,11 +195,7 @@ def main():
         print(result.stderr)
         sys.exit(1)
     else:
-        # Extract instrument count from output
-        if '10/10 instruments loaded' in result.stdout:
-            print("✅ Loaded 10 instruments")
-        else:
-            print("✅ Seed data loaded")
+        print("✅ Seed data loaded")
     
     # Create test data if requested
     if args.with_test_data:

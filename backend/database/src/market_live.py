@@ -1,39 +1,33 @@
 """
-Near-real-time market data in DynamoDB (plans/realtime-market-intelligence.md, Phase 5).
+Near-real-time prices in DynamoDB.
 
-backend/pricer writes it every 5 minutes during the NSE session, and
-GET /api/market/snapshot reads it, so an open tab can poll every minute
+backend/pricer writes them every 5 minutes during the NSE session, and
+GET /api/market/snapshot reads them, so an open tab can poll every minute
 without touching Aurora.
 
-  samruddhi-market-latest    PK symbol. One item per instrument or index, plus "_meta"
-                        (source, delay and exchange holidays, for the session state).
-  samruddhi-market-intraday  PK series ("NIFTY50#2026-09-28"), SK minute (minutes after
-                        midnight IST at the end of the 5-minute bar). Items expire
-                        after 7 days.
+  samruddhi-market-latest  PK symbol. One item per held or watched NSE/BSE
+                           instrument, plus "_meta" (source, delay and exchange
+                           holidays, for the session state).
 
 Every price is published DELAY_MINUTES after the end of the 5-minute bar it
 comes from, whatever the source's own delay, so "15 min delayed" is always true.
 Yahoo Finance is demo data; a licensed vendor must replace it before any public
-launch (section 10.4).
+launch (plans/realtime-market-intelligence.md, section 10.4).
 """
 
 import os
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence
 
 from .market_session import CLOSE, IST, OPEN, session_state
 
 LATEST_TABLE = os.getenv("MARKET_LATEST_TABLE", "samruddhi-market-latest")
-INTRADAY_TABLE = os.getenv("MARKET_INTRADAY_TABLE", "samruddhi-market-intraday")
 DELAY_MINUTES = int(os.getenv("SNAPSHOT_DELAY_MINUTES", "15"))
 BAR_MINUTES = 5
-INTRADAY_TTL = timedelta(days=7)
 META = "_meta"
-MAX_SYMBOLS = 50
+MAX_SYMBOLS = 99  # BatchGetItem reads 100 items at a time, one of them _meta
 
-# Index-level series for the Market page, with their Yahoo tickers (as in backend/market/series.py)
-INDICES: Dict[str, Tuple[str, str]] = {"NIFTY50": ("Nifty 50", "^NSEI"), "INDIAVIX": ("India VIX", "^INDIAVIX")}
 SOURCE_LABELS = {"yahoo": "Yahoo Finance (demo data)"}
 
 
@@ -76,23 +70,19 @@ def _dec(value: Optional[float], places: int = 4) -> Optional[Decimal]:
 def latest_item(
     symbol: str,
     *,
-    kind: str,
     price: float,
     prev_close: Optional[float],
     as_of: datetime,
     source: str,
     updated_at: datetime,
-    name: Optional[str] = None,
     day_open: Optional[float] = None,
     day_high: Optional[float] = None,
     day_low: Optional[float] = None,
 ) -> Dict:
-    """One samruddhi-market-latest item. change_pct is a fraction (0.012 = 1.2%), like /api/market/*."""
+    """One samruddhi-market-latest item. change_pct is a fraction (0.012 = 1.2%)."""
     change = price - prev_close if prev_close else None
     item = {
         "symbol": symbol,
-        "kind": kind,
-        "name": name,
         "price": _dec(price),
         "prev_close": _dec(prev_close),
         "change": _dec(change),
@@ -111,27 +101,12 @@ def latest_item(
 def meta_item(holidays: Iterable[date], source: str, updated_at: datetime) -> Dict:
     return {
         "symbol": META,
-        "kind": "meta",
         "source": source,
         "delay_minutes": DELAY_MINUTES,
         "bar_minutes": BAR_MINUTES,
         "holidays": sorted(d.isoformat() for d in holidays),
         "updated_at": updated_at.astimezone(IST).isoformat(),
     }
-
-
-def intraday_items(symbol: str, points: Sequence[Tuple[datetime, float]]) -> List[Dict]:
-    """samruddhi-market-intraday items for (bar end, price) points."""
-    items = []
-    for end, price in points:
-        local = end.astimezone(IST)
-        items.append({
-            "series": f"{symbol}#{local.date().isoformat()}",
-            "minute": local.hour * 60 + local.minute,
-            "price": _dec(price),
-            "expires_at": int((end + INTRADAY_TTL).timestamp()),
-        })
-    return items
 
 
 def _plain(value):
@@ -170,24 +145,10 @@ def write_latest(items: List[Dict], dynamodb=None) -> int:
     return len(items)
 
 
-def write_intraday(items: List[Dict], dynamodb=None) -> int:
-    table = (dynamodb or resource()).Table(INTRADAY_TABLE)
-    with table.batch_writer(overwrite_by_pkeys=["series", "minute"]) as batch:
-        for item in items:
-            batch.put_item(Item=item)
-    return len(items)
-
-
-def read_snapshot(symbols: Sequence[str], now: datetime, intraday: Sequence[str] = (), dynamodb=None) -> Dict:
-    """Delayed prices for the indices and the given symbols, plus the session state.
-
-    Two DynamoDB calls at most (BatchGetItem, then a Query per intraday
-    series); nothing here reads Aurora.
-    """
-    from boto3.dynamodb.conditions import Key
-
+def read_snapshot(symbols: Sequence[str], now: datetime, dynamodb=None) -> Dict:
+    """Delayed prices for the given symbols, plus the session state. Nothing here reads Aurora."""
     dynamodb = dynamodb or resource()
-    wanted = list(dict.fromkeys([META, *INDICES, *symbols]))
+    wanted = list(dict.fromkeys([META, *symbols]))
     keys = [{"symbol": s} for s in wanted]
     items: Dict[str, Dict] = {}
     for _ in range(3):  # BatchGetItem may return some keys unprocessed under load
@@ -204,7 +165,7 @@ def read_snapshot(symbols: Sequence[str], now: datetime, intraday: Sequence[str]
     meta = items.pop(META, None) or {}
     holidays = [date.fromisoformat(d) for d in meta.get("holidays", [])]
     source = meta.get("source")
-    body = {
+    return {
         "available": bool(items),
         "session": session_state(now, holidays),
         "updates": update_window(now, holidays),
@@ -212,16 +173,5 @@ def read_snapshot(symbols: Sequence[str], now: datetime, intraday: Sequence[str]
         "source_label": SOURCE_LABELS.get(source, source),
         "delay_minutes": int(meta.get("delay_minutes", DELAY_MINUTES)),
         "updated_at": meta.get("updated_at"),
-        "indices": {s: items[s] for s in INDICES if s in items},
-        "quotes": {s: items[s] for s in symbols if s in items},
-        "intraday": {},
+        "quotes": items,
     }
-    for series_id in intraday:
-        index = body["indices"].get(series_id)
-        if not index:
-            continue
-        day = index["as_of"][:10]  # the IST date of the latest price
-        response = dynamodb.Table(INTRADAY_TABLE).query(KeyConditionExpression=Key("series").eq(f"{series_id}#{day}"))
-        points = [[int(i["minute"]), float(i["price"])] for i in response.get("Items", [])]
-        body["intraday"][series_id] = {"date": day, "points": points}
-    return body

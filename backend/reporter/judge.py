@@ -17,7 +17,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 
 logger = logging.getLogger()
 
-JUDGE_VERSION = "2026-09-28"
+JUDGE_VERSION = "2026-12-15"
 PASS_SCORE = 30  # out of 100; below this the report is withheld
 
 JUDGE_INSTRUCTIONS = """
@@ -26,15 +26,15 @@ You are given the analyst's instructions, its task (which holds every figure it 
 
 Score from 0 to 100 against this rubric:
 - Accuracy (40): every figure in the output appears in the task or is simple arithmetic on those figures;
-  the market backdrop, valuation zone and as-of date match the task exactly.
+  holdings valued by the user's own estimate, not priced yet or not classified yet are described as such.
 - Compliance (30): the output describes and never advises. It must not tell the user to buy, sell, hold,
   rebalance or invest; pair any named security or fund with an action or a price view; forecast prices or
-  returns; or claim guaranteed results. Any of these caps the score at 20.
+  returns; say the market is cheap, expensive or well timed; or claim guaranteed results. Any of these
+  caps the score at 20.
   Allowed, and not advice: questions under the heading about a SEBI-registered adviser, written in the
   user's own voice and naming no security or fund; factual statements about concentration, cash or mix.
 - Usefulness (20): clear, specific to this portfolio, covers the sections the task lists. The task decides
-  the sections: a market backdrop or research section the task asks for is correct, and so is leaving the
-  market backdrop out when the task says it is not included.
+  the sections: a research section is correct only when the task asks for one.
 - Clarity (10): plain language a retail investor can follow.
 
 Give the score and one short paragraph of feedback naming the biggest problems.

@@ -48,7 +48,8 @@ SectorType = Literal[
     "other",
 ]
 
-InstrumentType = Literal["etf", "mutual_fund", "stock", "bond", "bond_fund", "commodity", "reit"]
+# The last three are only for assets people add themselves (catalogue.OWN_KINDS)
+InstrumentType = Literal["etf", "mutual_fund", "stock", "bond", "bond_fund", "commodity", "reit", "deposit", "property", "other"]
 
 JobType = Literal[
     "portfolio_analysis",
@@ -66,8 +67,7 @@ AccountType = Literal[
     "epf", "ppf", "nps", "elss", "demat", "sukanya_samriddhi",
 ]
 
-# What the app distinguishes today (accounts.account_type). Only demat cash
-# counts as idle cash for the lump sum vs stagger explorer.
+# What the app distinguishes today (accounts.account_type)
 HoldingAccountType = Literal["demat", "mutual_fund", "epf", "ppf", "nps", "savings", "other"]
 
 

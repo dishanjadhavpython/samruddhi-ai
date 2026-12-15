@@ -8,6 +8,7 @@ import { AnalysisProvider } from "@/lib/analysis-context";
 import { MarketProvider } from "@/lib/market-context";
 import { PortfolioProvider } from "@/lib/portfolio-context";
 import { PreferencesProvider } from "@/lib/preferences";
+import { WatchlistProvider } from "@/lib/watchlist-context";
 
 const geist = Geist({ subsets: ["latin"], display: "swap" });
 const geistMono = Geist_Mono({ subsets: ["latin"], display: "swap" });
@@ -32,12 +33,14 @@ export default function App({ Component, pageProps }: AppProps) {
       >
         <PreferencesProvider>
           <PortfolioProvider>
-            <MarketProvider>
-              <AnalysisProvider>
-                <Component {...pageProps} />
-                <ToastContainer />
-              </AnalysisProvider>
-            </MarketProvider>
+            <WatchlistProvider>
+              <MarketProvider>
+                <AnalysisProvider>
+                  <Component {...pageProps} />
+                  <ToastContainer />
+                </AnalysisProvider>
+              </MarketProvider>
+            </WatchlistProvider>
           </PortfolioProvider>
         </PreferencesProvider>
       </ClerkProvider>

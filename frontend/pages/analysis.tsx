@@ -140,15 +140,11 @@ interface ReadingLayoutProps {
   aside?: ReactNode;
 }
 
-/** Where the report's market figures and research came from */
+/** How much dated research the report cites */
 function ReportChips({ payload }: { payload: NonNullable<Job["report_payload"]> }) {
-  const market = payload.market;
   const sources = payload.citations?.length ?? 0;
   return (
     <>
-      {market?.available && market.context_allowed && market.as_of && (
-        <span className="sm-chip">Market figures as of {formatMarketDate(market.as_of)}</span>
-      )}
       {sources > 0 && (
         <span className="sm-chip">
           {sources} dated source{sources === 1 ? "" : "s"}
@@ -271,7 +267,7 @@ export default function Analysis() {
     </LinkButton>
   );
   const [fetched, setFetched] = useState<Job | null>(null);
-  const [notFound, setNotFound] = useState(false);
+  const [failedId, setFailedId] = useState<string | null>(null);
 
   const jobId = typeof router.query.job_id === "string" ? router.query.job_id : null;
   const tabParam = typeof router.query.tab === "string" && TABS.includes(router.query.tab as Tab) ? (router.query.tab as Tab) : "report";
@@ -279,16 +275,30 @@ export default function Analysis() {
   useEffect(() => setTab(tabParam), [tabParam]);
 
   const completed = jobs.filter((j) => j.status === "completed");
-  const fromList = jobId ? jobs.find((j) => j.id === jobId) : completed[0];
-  const job = fromList ?? (fetched?.id === jobId ? fetched : null);
+  const row = jobId ? jobs.find((j) => j.id === jobId) : completed[0];
+  const selectedId = jobId ?? row?.id ?? null;
+  // The jobs list leaves the report, charts and projection out (older runs
+  // aren't in it at all), so the run on screen is fetched in full
+  const needsFetch = jobsLoaded && (!row || Boolean(row.summary));
+  const job = row && !row.summary ? row : fetched && fetched.id === selectedId ? fetched : null;
+  const failed = Boolean(selectedId) && failedId === selectedId;
 
-  // Older reports fall outside the jobs list — fetch them directly
   useEffect(() => {
-    if (!jobId || !jobsLoaded || jobs.some((j) => j.id === jobId)) return;
-    api<unknown>(`/api/jobs/${jobId}`)
-      .then((raw) => setFetched(normalizeJob(raw)))
-      .catch(() => setNotFound(true));
-  }, [jobId, jobsLoaded, jobs, api]);
+    if (!selectedId || !needsFetch) return;
+    let cancelled = false;
+    api<unknown>(`/api/jobs/${selectedId}`)
+      .then((raw) => {
+        if (cancelled) return;
+        setFetched(normalizeJob(raw));
+        setFailedId(null);
+      })
+      .catch(() => {
+        if (!cancelled) setFailedId(selectedId);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, needsFetch, row?.status, api]);
 
   const pickReport = (id: string) => router.push({ pathname: "/analysis", query: { job_id: id, tab } }, undefined, { shallow: true });
   const changeTab = (next: Tab) => {
@@ -314,7 +324,7 @@ export default function Analysis() {
     />
   );
 
-  if (!jobsLoaded || (jobId && !job && !notFound)) {
+  if (!jobsLoaded || (selectedId && !job && !failed)) {
     return (
       <Layout title="Reports">
         <Skeleton className="h-12 w-1/2" />
@@ -330,8 +340,8 @@ export default function Analysis() {
         <div className="sm-card mt-7">
           <EmptyState
             icon={<FileText className="h-5 w-5" strokeWidth={2} />}
-            title={notFound ? "That report doesn't exist" : "No reports yet"}
-            body={notFound ? "It may belong to another account, or the link is incomplete." : "Run an analysis and the team writes a report, draws charts and projects your retirement. It takes a few minutes."}
+            title={failed ? (row ? "That report didn't load" : "That report doesn't exist") : "No reports yet"}
+            body={failed ? (row ? "Reload the page to try again." : "It may belong to another account, or the link is incomplete.") : "Run an analysis and the team writes a report, draws charts and projects your retirement. It takes a few minutes."}
             action={
               <Button onClick={() => startAnalysis().then(() => router.push("/ai-team"))} loading={starting} disabled={Boolean(activeJob && (activeJob.status === "running" || activeJob.status === "pending"))}>
                 Run analysis
@@ -473,7 +483,7 @@ export default function Analysis() {
             <Card title="Timeline" icon={<Clock className="h-4 w-4 text-muted" strokeWidth={2} />}>
               <ol className="relative space-y-5 border-l border-line pl-5">
                 {[
-                  { label: "Requested", at: job.created_at, note: isScheduled(job) ? "By the 2-hourly price refresh" : "By you" },
+                  { label: "Requested", at: job.created_at, note: isScheduled(job) ? "Automatically" : "By you" },
                   { label: "Picked up by the Planner", at: job.started_at, note: `Waited ${formatDuration(queueWaitMs(job))} in the queue` },
                   { label: job.status === "failed" ? "Failed" : "Finished", at: job.completed_at, note: `Agents worked for ${formatDuration(jobDurationMs(job))}` },
                 ].map((step) => (

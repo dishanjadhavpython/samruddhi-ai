@@ -8,8 +8,8 @@ plans/realtime-market-intelligence.md (section 10.3) and against the numbers
 the code computed.
 
 Severity:
-- "block": banned phrasing, or a named security paired with an action or a
-  price view. The caller retries once with feedback(), then uses
+- "block": banned phrasing, a named security paired with an action or a
+  price view, or the yearly target income added up over years. The caller retries once with feedback(), then uses
   FALLBACK_NARRATIVE.
 - "warn": a ₹ or % figure that matches no computed fact. Logged and saved
   with the payload, not blocked yet: agents legitimately derive figures
@@ -24,7 +24,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-GUARDRAILS_VERSION = "2026-09-28b"
+GUARDRAILS_VERSION = "2026-12-15"
 
 BLOCK = "block"
 WARN = "warn"
@@ -149,11 +149,14 @@ class NarrativeFacts:
     amounts: List[float] = field(default_factory=list)  # ₹ figures
     percents: List[float] = field(default_factory=list)  # e.g. 42.5 for 42.5%
     securities: List[str] = field(default_factory=list)  # symbols and names held
-    # Market context: the computed Nifty 50 valuation zone label ("Typical"),
-    # None when there is none; and whether timing context may appear at all
-    # (not under a 3-year horizon, plan principle 7)
-    zone_label: Optional[str] = None
-    market_context_allowed: bool = True
+    # Whether the text may say how the market is valued at all. Off unless a
+    # caller supplies a computed zone (src/market_brief.add_facts); reports and
+    # retirement analyses never do.
+    market_context_allowed: bool = False
+    zone_label: Optional[str] = None  # the computed Nifty 50 valuation zone ("Typical")
+    # The user's target income a year, where adding it up over years would
+    # mislead (it ignores inflation and returns). Only the Reporter sets it.
+    yearly_target: Optional[float] = None
 
 
 @dataclass
@@ -190,6 +193,15 @@ class GuardrailResult:
             "passed": self.passed,
             "violations": [asdict(v) for v in self.violations],
         }
+
+
+_THINKING = re.compile(r"<thinking>.*?</thinking>", re.IGNORECASE | re.DOTALL)
+_LEADING_RULES = re.compile(r"^(?:\s*-{3,}[ \t]*\n)+")
+
+
+def without_thinking(text: str) -> str:
+    """The narrative without the model's private notes, which Nova Pro rarely leaves in, or divider lines before the start."""
+    return _LEADING_RULES.sub("", _THINKING.sub("", text)).lstrip()
 
 
 def with_disclosure(text: str) -> str:
@@ -269,6 +281,14 @@ def _amount_grounded(raw: str, suffix: Optional[str], facts: List[float]) -> boo
     return any(abs(value - f) <= max(0.005 * abs(f), rounding) for f in facts)
 
 
+def _years_of_target(raw: str, suffix: Optional[str], yearly_target: Optional[float]) -> Optional[int]:
+    """N when an amount is exactly N years of the target income added up, for 2 to 60 years."""
+    if not yearly_target:
+        return None
+    years = float(raw.replace(",", "")) * _MULTIPLIERS.get((suffix or "").lower(), 1.0) / yearly_target
+    return round(years) if 2 <= round(years) <= 60 and abs(years - round(years)) < 0.001 else None
+
+
 def _check_numbers(text: str, facts: NarrativeFacts) -> List[Violation]:
     found = []
     for match in _AMOUNT.finditer(text):
@@ -276,7 +296,16 @@ def _check_numbers(text: str, facts: NarrativeFacts) -> List[Violation]:
         if float(raw.replace(",", "")) == 0:
             continue
         if not _amount_grounded(raw, suffix, facts.amounts):
-            found.append(Violation("ungrounded_number", f'"{match.group(0).strip()}" matches no computed amount', WARN))
+            shown = match.group(0).strip()
+            years = _years_of_target(raw, suffix, facts.yearly_target)
+            if years:
+                found.append(Violation(
+                    "target_added_up",
+                    f'"{shown}" is the yearly target income added up over {years} years. Leave that sum out, and any comparison with it',
+                    BLOCK,
+                ))
+            else:
+                found.append(Violation("ungrounded_number", f'"{shown}" matches no computed amount', WARN))
     for match in _PERCENT.finditer(text):
         value = float(match.group(1))
         if not any(abs(value - f) <= max(0.5, 0.005 * abs(f)) for f in facts.percents):
@@ -285,12 +314,12 @@ def _check_numbers(text: str, facts: NarrativeFacts) -> List[Violation]:
 
 
 def _check_zone(text: str, facts: NarrativeFacts) -> List[Violation]:
-    """Zone labels must match the computed zone, and none may appear when timing context is off."""
+    """No market valuation talk unless it was supplied, and then only the computed zone."""
     found = []
     mentions = [next(g for g in m.groups() if g) for m in _ZONE_MENTION.finditer(text)]
     if not facts.market_context_allowed:
         if mentions or _TIMING_CONTEXT.search(text):
-            found.append(Violation("horizon", "mentions the market valuation zone, which isn't shown for horizons under 3 years", BLOCK))
+            found.append(Violation("market_view", "says how the market is valued, which this text must not do", BLOCK))
         return found
     for label in mentions:
         if facts.zone_label is None:
@@ -318,6 +347,8 @@ def validate_narrative(text: str, facts: Optional[NarrativeFacts] = None) -> Gua
     """Check an AI-written narrative. See the module docstring for severities."""
     facts = facts or NarrativeFacts()
     violations = _check_banned(text)
+    if "<thinking" in text.lower():  # a tag without_thinking() couldn't pair up
+        violations.append(Violation("thinking", "shows your private notes in <thinking> tags. Write only the text for the user", BLOCK))
     violations += _check_securities(text, facts.securities)
     violations += _check_zone(text, facts)
     violations += _check_numbers(text, facts)

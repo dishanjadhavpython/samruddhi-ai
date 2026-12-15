@@ -25,7 +25,6 @@ from series import (
     KNOWN_BREAKS,
     METHOD_VERSION,
     NIFTY50,
-    NSE_HOLIDAYS,
     PB,
     PE,
     SOURCE_NIFTY_INDICES,
@@ -33,6 +32,8 @@ from series import (
     TRI,
     YAHOO_TICKERS,
 )
+from src.market_session import NSE_HOLIDAYS
+
 from sources import fetch_yahoo_closes, final_closes
 
 logger = logging.getLogger(__name__)

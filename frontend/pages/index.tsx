@@ -20,8 +20,8 @@ const SAMPLE_MIX = [
 
 const STEPS = [
   { icon: Workflow, title: "Planner", body: "Checks every holding and decides which specialists to call." },
-  { icon: Tags, title: "Tagger", body: "Classifies anything new by asset class, region and sector." },
-  { icon: FileText, title: "Reporter", body: "Writes your review, with market context from the Researcher." },
+  { icon: Tags, title: "Tagger", body: "Works out what each new fund holds by asset class, region and sector." },
+  { icon: FileText, title: "Reporter", body: "Writes your review from your own holdings, cash and targets." },
   { icon: BarChart3, title: "Charter", body: "Draws the charts that explain where your money sits." },
   { icon: LineChart, title: "Retirement", body: "Simulates 500 market paths to test whether your savings last." },
 ];
@@ -123,7 +123,7 @@ export default function Home() {
                   </div>
                 </div>
                 <blockquote className="mt-4 border-l-2 border-accent pl-3 text-[13px] leading-5 text-ink-2">
-                  &ldquo;Equity is 8 points above the 70% target you set, mostly because NIFTYBEES has grown. That is about ₹3.9 lakh above your own target.&rdquo;
+                  &ldquo;Equity is 8 points above the 70% target you set, mostly because your flexi cap fund has grown. That is about ₹3.9 lakh above your own target.&rdquo;
                 </blockquote>
               </motion.div>
             </div>
@@ -169,10 +169,10 @@ export default function Home() {
             <div className="relative">
               <h3 className="font-display text-[28px] font-semibold leading-tight tracking-[-0.03em]">Built for how Indians invest</h3>
               <p className="mt-3 max-w-[52ch] text-[15px] leading-7 text-white/70">
-                Rupees with lakh and crore grouping, a catalogue of Indian ETFs and funds, and accounts that match yours.
+                Search any company on NSE, BSE or the major world exchanges and every AMFI mutual fund. Add a private company, FD or gold with your own value. Everything totals in rupees.
               </p>
               <div className="mt-6 flex flex-wrap gap-2">
-                {["EPF", "PPF", "NPS", "Demat", "Mutual funds", "Gold ETFs", "Liquid funds"].map((tag) => (
+                {["EPF", "PPF", "NPS", "Demat", "Mutual funds", "US and global stocks", "Unlisted shares", "FDs and bonds", "Gold", "Property"].map((tag) => (
                   <span key={tag} className="rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-[13px] font-medium">
                     {tag}
                   </span>

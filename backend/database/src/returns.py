@@ -5,8 +5,6 @@ Portfolio returns from the transaction ledger (plan section 4.3, Phase 3).
   average-cost method brokers show as "average price"
 - xirr(): annualised return on dated cash flows, in Excel's XIRR convention
   (actual days / 365), so results match a spreadsheet
-- same_flows_benchmark(): what the same rupees, on the same dates, would have
-  done in an index ("public market equivalent")
 - value_history(): daily market value and cost basis from the ledger and
   daily closes
 
@@ -141,7 +139,7 @@ def apply(holding: Holding, txn: Txn) -> None:
     elif t == "sell":
         if q > holding.quantity + EPSILON:
             raise LedgerError(
-                f"The sale of {q:g} {txn.symbol} on {txn.trade_date.isoformat()} is more than the "
+                f"The sale of {q:g} units on {txn.trade_date.isoformat()} is more than the "
                 f"{holding.quantity:g} units held on that date."
             )
         if not holding.unknown_cost and holding.quantity > EPSILON:
@@ -154,7 +152,7 @@ def apply(holding: Holding, txn: Txn) -> None:
             holding.quantity, holding.cost_basis, holding.unknown_cost = 0.0, 0.0, False
     elif t in {"split", "bonus"}:
         if holding.quantity + q <= EPSILON:
-            raise LedgerError(f"The {t} on {txn.trade_date.isoformat()} would leave no {txn.symbol} units.")
+            raise LedgerError(f"The {t} on {txn.trade_date.isoformat()} would leave no units.")
         holding.quantity += q
     elif t == "dividend":
         holding.dividends += txn.amount or 0.0
@@ -297,53 +295,6 @@ class Series:
     @property
     def last(self) -> Optional[date]:
         return self.dates[-1] if self.dates else None
-
-
-# ---------------------------------------------------------------------------
-# Benchmark on the same cash flows
-# ---------------------------------------------------------------------------
-
-
-def same_flows_benchmark(flows: Sequence[Tuple[date, float]], index: Series, end: date) -> Optional[Dict]:
-    """Invest and withdraw the same rupees on the same dates in the index.
-
-    Returns the index units' value at `end` and the XIRR of the same flows
-    ending in that value, or None when the index doesn't cover a flow date.
-    """
-    if not flows or not index:
-        return None
-    units = 0.0
-    for day, amount in sorted(flows):
-        level = index.at(day)
-        if level is None:
-            return None
-        units -= amount / level
-    end_level = index.at(end)
-    if end_level is None:
-        return None
-    value = units * end_level
-    return {
-        "value": value,
-        "xirr": xirr(list(flows) + [(end, value)]) if value > 0 else None,
-        "units": units,
-        "end_level": end_level,
-    }
-
-
-def benchmark_path(flows: Sequence[Tuple[date, float]], index: Series, days: Sequence[date]) -> List[Optional[float]]:
-    """Value of the same-flows index holding on each day (None before the first flow)."""
-    ordered_flows = sorted(flows)
-    out, units, i = [], 0.0, 0
-    for day in days:
-        while i < len(ordered_flows) and ordered_flows[i][0] <= day:
-            level = index.at(ordered_flows[i][0])
-            if level is None:
-                return [None] * len(days)
-            units -= ordered_flows[i][1] / level
-            i += 1
-        level = index.at(day)
-        out.append(units * level if i and level is not None else None)
-    return out
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,22 @@
+# Copy to terraform.tfvars
+aws_region  = "ap-southeast-2" # the same region as the database (part 5)
+name_prefix = "samruddhi"
+
+# From part 5: cd ../5_database && terraform output
+aurora_cluster_arn = ""
+aurora_secret_arn  = ""
+
+# The inference profile that covers bedrock_region: us., eu. or apac.amazon.nova-pro-v1:0
+bedrock_model_id = "apac.amazon.nova-pro-v1:0"
+bedrock_region   = "ap-southeast-2"
+
+# S3 Vectors bucket from part 3. Empty: no knowledge base, and reports leave research out
+vector_bucket = ""
+
+# The daily market note is paused (it needs 10_market)
+enable_market_note = false
+
+# LangFuse traces and scores (optional)
+langfuse_public_key = ""
+langfuse_secret_key = ""
+langfuse_host       = "https://us.cloud.langfuse.com"

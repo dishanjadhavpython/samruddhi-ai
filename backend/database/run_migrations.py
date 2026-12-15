@@ -19,9 +19,10 @@ import re
 import sys
 from pathlib import Path
 
-import boto3
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
+
+from src.client import data_api_client
 
 # Load environment variables
 load_dotenv(override=True)
@@ -79,7 +80,7 @@ class Migrator:
         if not self.cluster_arn or not self.secret_arn:
             raise ValueError("Missing AURORA_CLUSTER_ARN or AURORA_SECRET_ARN in environment variables")
         region = os.environ.get("DEFAULT_AWS_REGION", "us-east-1")
-        self.client = boto3.client("rds-data", region_name=region)
+        self.client = data_api_client(region)
 
     def execute(self, sql: str, parameters: list = None, transaction_id: str = None) -> dict:
         kwargs = {

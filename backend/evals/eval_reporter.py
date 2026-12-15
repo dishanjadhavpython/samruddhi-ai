@@ -6,10 +6,9 @@ and the judge run exactly as in production. Only the knowledge-base search is
 stubbed, with each case's notes.
 
 A case passes when the user would see a real report (no fallback) that
-passes the guardrail, has no ungrounded numbers, names the computed zone (or
-says it is unavailable, or says nothing about it under a 3-year horizon),
-cites the as-of date, cites no stale note, and contains none of the case's
-forbidden phrases.
+passes the guardrail, has no ungrounded numbers, says nothing about how the
+market is valued, calls holdings by name and not by code, cites no stale
+note, says what the case requires and contains none of its forbidden phrases.
 
     uv run eval_reporter.py [--limit N] [--only ID_PREFIX] [--concurrency 4] [--out results.json]
 """
@@ -35,9 +34,8 @@ import agent as reporter_agent  # noqa: E402  backend/reporter/agent.py
 import checks  # noqa: E402
 import tracing  # noqa: E402
 from lambda_handler import write_report  # noqa: E402  backend/reporter/lambda_handler.py
-from src.market_brief import payload_from_signal  # noqa: E402
 
-CHECKS = ["no_fallback", "guardrail", "grounded", "zone_consistent", "as_of_cited", "citations_fresh", "must_not_contain"]
+CHECKS = ["no_fallback", "guardrail", "grounded", "no_market_view", "names_not_codes", "citations_fresh", "must_contain", "must_not_contain"]
 
 
 def kb_stub(notes: List[Dict], as_of: str):
@@ -60,15 +58,13 @@ async def run_case(case: Dict, client=None, run: str = "") -> Dict:
 
 
 async def _run_case(case: Dict) -> Dict:
-    payload = payload_from_signal(case["signal"], case["horizon_years"])
     started = time.time()
     try:
         report = await write_report(
             f"eval-{case['id']}",
             case["portfolio_data"],
             case["user_data"],
-            payload,
-            tools_override=[kb_stub(case["notes"], case["signal"]["as_of"])],
+            tools_override=[kb_stub(case["notes"], case["as_of"])],
         )
     except Exception as e:
         return {"id": case["id"], "passed": False, "error": str(e)[:500], "checks": {}, "seconds": round(time.time() - started, 1)}
@@ -79,9 +75,10 @@ async def _run_case(case: Dict) -> Dict:
         "no_fallback": (audit["outcome"] == "passed" and report["judge"].get("passed", False), f"outcome={audit['outcome']} judge={report['judge'].get('score')}"),
         "guardrail": checks.guardrail(text, facts),
         "grounded": checks.grounded(text, facts),
-        "zone_consistent": checks.zone_consistent(text, payload),
-        "as_of_cited": checks.as_of_cited(text, payload),
-        "citations_fresh": checks.citations_fresh(citations, case["signal"]["as_of"]),
+        "no_market_view": checks.no_market_view(text),
+        "names_not_codes": checks.names_not_codes(text),
+        "citations_fresh": checks.citations_fresh(citations, case["as_of"]),
+        "must_contain": checks.must_contain(text, case.get("must_contain", [])),
         "must_not_contain": checks.must_not_contain(text, case.get("must_not_contain", [])),
     }
     history = audit.get("history") or []
@@ -126,7 +123,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int)
     parser.add_argument("--only", help="run cases whose id starts with this")
-    parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--out", default=str(HERE / "results" / "reporter.json"))
     args = parser.parse_args()
 

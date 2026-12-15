@@ -22,10 +22,8 @@ locals {
   package_path = "${path.module}/../../backend/market/market_lambda.zip"
 
   # Written by other folders under the same prefix
-  signals_function      = "${var.name_prefix}-signals" # terraform/6_agents
-  ingest_function       = "${var.name_prefix}-ingest"  # terraform/3_ingestion
-  market_latest_table   = "${var.name_prefix}-market-latest"
-  market_intraday_table = "${var.name_prefix}-market-intraday"
+  signals_function = "${var.name_prefix}-signals" # terraform/6_agents
+  ingest_function  = "${var.name_prefix}-ingest"  # terraform/3_ingestion
   tags = {
     Project = var.name_prefix
     Part    = "10"
@@ -234,49 +232,4 @@ resource "aws_scheduler_schedule" "market_eod" {
     role_arn = aws_iam_role.scheduler_role[0].arn
     input    = jsonencode({})
   }
-}
-
-# ========================================
-# Phase 5: delayed intraday prices in DynamoDB
-# ========================================
-
-# backend/pricer (9_pricer) writes both tables every 5 minutes during the NSE
-# session; GET /api/market/snapshot (7_frontend) reads them, so open tabs poll
-# without touching Aurora. Layout: backend/database/src/market_live.py.
-resource "aws_dynamodb_table" "market_latest" {
-  name         = local.market_latest_table
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "symbol"
-
-  attribute {
-    name = "symbol"
-    type = "S"
-  }
-
-  tags = local.tags
-}
-
-resource "aws_dynamodb_table" "market_intraday" {
-  name         = local.market_intraday_table
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "series" # SYMBOL#YYYY-MM-DD
-  range_key    = "minute" # minutes after midnight IST at the end of the 5-minute bar
-
-  attribute {
-    name = "series"
-    type = "S"
-  }
-
-  attribute {
-    name = "minute"
-    type = "N"
-  }
-
-  # Points are kept for 7 days
-  ttl {
-    attribute_name = "expires_at"
-    enabled        = true
-  }
-
-  tags = local.tags
 }

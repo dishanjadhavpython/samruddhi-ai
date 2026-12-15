@@ -1,0 +1,12 @@
+# Copy this file to terraform.tfvars and fill in the values below.
+
+# AWS region for the database (the same region as every other part)
+aws_region = "us-east-1"
+
+# Prefix for every resource name; use the same one in every directory and in .env (NAME_PREFIX)
+name_prefix = "samruddhi"
+
+# 0 pauses the cluster after 5 idle minutes (cheapest for development; the first
+# query after a pause waits about 15 seconds). 0.5 keeps it always on.
+min_capacity = 0
+max_capacity = 1

@@ -1,9 +1,9 @@
 """
 Manual, prices-only refresh — no SQS, no analysis jobs, no Bedrock cost.
 
-Updates instruments.current_price for exchange-traded instruments from Yahoo
-Finance (15 minutes delayed during the session) and publishes the same prices,
-the Nifty 50 and India VIX to DynamoDB for GET /api/market/snapshot. Run this
+Updates instruments.current_price for held and watched NSE and BSE listings from
+Yahoo Finance (15 minutes delayed during the session) and publishes the same
+prices to DynamoDB for GET /api/market/snapshot. Run this
 any time you want fresh prices outside the scheduled Lambda in
 lambda_handler.py (every 5 minutes during NSE hours once deployed).
 

@@ -8,17 +8,14 @@ import asyncio
 import boto3
 import logging
 from typing import Dict, List, Any, Optional
-from datetime import datetime
 from dataclasses import dataclass, field
 
 from agents import function_tool, RunContextWrapper
 from agents.extensions.models.litellm_model import LitellmModel
 
-from src.market_brief import horizon_years, payload_from_signal, summary as market_summary
+from src.catalogue import PENDING
 
 logger = logging.getLogger()
-
-MARKET_METHOD_VERSION = os.getenv("MARKET_METHOD_VERSION", "v1-expanding")
 
 # Initialize Lambda client
 lambda_client = boto3.client("lambda")
@@ -36,8 +33,6 @@ class PlannerContext:
     """Context for planner agent tools."""
     job_id: str
     db: Optional[Any] = None
-    # Set once jobs.market_payload is written; the Reporter needs it first
-    market_payload: Optional[Dict[str, Any]] = None
     # Tool calls in order, for the audit log
     calls: List[str] = field(default_factory=list)
 
@@ -81,68 +76,56 @@ async def invoke_lambda_agent(
         return {"error": str(e)}
 
 
-def handle_missing_instruments(job_id: str, db) -> None:
-    """
-    Check for and tag any instruments missing allocation data.
-    This is done automatically before the agent runs.
-    """
-    logger.info("Planner: Checking for instruments missing allocation data...")
+def pending_instruments(job_id: str, db) -> List[Dict[str, Any]]:
+    """Holdings whose allocations only a look at the fund itself can settle.
 
-    # Get job and portfolio data
+    Companies and most funds are classified from exchange and AMFI data when
+    they are added. What those can't settle (ETFs, index and hybrid funds) is
+    marked pending and waits here for the Tagger.
+    """
     job = db.jobs.find_by_id(job_id)
     if not job:
-        logger.error(f"Job {job_id} not found")
+        raise ValueError(f"Job {job_id} not found")
+    pending = {}
+    for account in db.accounts.find_by_user(job["clerk_user_id"]):
+        for position in db.positions.find_by_account(account["id"]):
+            instrument = db.instruments.find_by_symbol(position["symbol"])
+            if instrument and instrument.get("classified_by") == PENDING:
+                pending[position["symbol"]] = {
+                    key: instrument.get(key) for key in ("symbol", "name", "instrument_type", "category")
+                }
+    return list(pending.values())
+
+
+def classify_pending_instruments(job_id: str, db) -> None:
+    """Send pending holdings to the Tagger before the agent runs.
+
+    A failure doesn't stop the analysis: the holding stays pending for next
+    time, and reports say its breakdown isn't known.
+    """
+    pending = pending_instruments(job_id, db)
+    if not pending:
+        logger.info("Planner: every holding is already classified")
         return
 
-    user_id = job["clerk_user_id"]
-    accounts = db.accounts.find_by_user(user_id)
-
-    missing = []
-    for account in accounts:
-        positions = db.positions.find_by_account(account["id"])
-        for position in positions:
-            instrument = db.instruments.find_by_symbol(position["symbol"])
-            if instrument:
-                has_allocations = bool(
-                    instrument.get("allocation_regions")
-                    and instrument.get("allocation_sectors")
-                    and instrument.get("allocation_asset_class")
-                )
-                if not has_allocations:
-                    missing.append(
-                        {"symbol": position["symbol"], "name": instrument.get("name", "")}
-                    )
-            else:
-                missing.append({"symbol": position["symbol"], "name": ""})
-
-    if missing:
-        logger.info(
-            f"Planner: Found {len(missing)} instruments needing classification: {[m['symbol'] for m in missing]}"
+    symbols = [p["symbol"] for p in pending]
+    logger.info(f"Planner: {len(pending)} holdings to classify: {symbols}")
+    if MOCK_LAMBDAS:
+        logger.info("[MOCK] Would invoke the Tagger")
+        return
+    try:
+        response = lambda_client.invoke(
+            FunctionName=TAGGER_FUNCTION,
+            InvocationType="RequestResponse",
+            Payload=json.dumps({"instruments": pending, "job_id": job_id}),
         )
-
-        try:
-            response = lambda_client.invoke(
-                FunctionName=TAGGER_FUNCTION,
-                InvocationType="RequestResponse",
-                Payload=json.dumps({"instruments": missing, "job_id": job_id}),
-            )
-
-            result = json.loads(response["Payload"].read())
-
-            if isinstance(result, dict) and "statusCode" in result:
-                if result["statusCode"] == 200:
-                    logger.info(
-                        f"Planner: InstrumentTagger completed - Tagged {len(missing)} instruments"
-                    )
-                else:
-                    logger.error(
-                        f"Planner: InstrumentTagger failed with status {result['statusCode']}"
-                    )
-
-        except Exception as e:
-            logger.error(f"Planner: Error tagging instruments: {e}")
-    else:
-        logger.info("Planner: All instruments have allocation data")
+        result = json.loads(response["Payload"].read())
+        if response.get("FunctionError") or result.get("statusCode") != 200:
+            logger.error(f"Planner: the Tagger failed: {result}")
+        else:
+            logger.info(f"Planner: the Tagger finished: {json.loads(result['body']).get('updated')}")
+    except Exception as e:
+        logger.error(f"Planner: could not run the Tagger: {e}")
 
 
 def load_portfolio_summary(job_id: str, db) -> Dict[str, Any]:
@@ -191,36 +174,6 @@ def load_portfolio_summary(job_id: str, db) -> Dict[str, Any]:
     except Exception as e:
         logger.error(f"Error loading portfolio summary: {e}")
         raise
-
-
-def build_market_payload(job_id: str, db) -> Dict[str, Any]:
-    """The market backdrop this job may use, from the latest market signal.
-
-    Deterministic (no LLM): index-level figures only, withheld when the
-    user's horizon is under 3 years (src/market_brief.py). Saved as
-    jobs.market_payload for the Reporter.
-    """
-    job = db.jobs.find_by_id(job_id)
-    if not job:
-        raise ValueError(f"Job {job_id} not found")
-    user = db.users.find_by_clerk_id(job["clerk_user_id"])
-    signal = db.market.latest_signal(MARKET_METHOD_VERSION)
-    payload = payload_from_signal(signal, horizon_years(user))
-    db.jobs.update_market(job_id, payload)
-    return payload
-
-
-async def invoke_market_context_internal(context: "PlannerContext") -> str:
-    """Write jobs.market_payload once per job and return a one-line summary."""
-    if context.market_payload is None:
-        try:
-            context.market_payload = await asyncio.to_thread(build_market_payload, context.job_id, context.db)
-        except Exception as e:
-            # The Reporter then writes without a backdrop and says so
-            logger.error(f"Planner: could not build the market backdrop: {e}")
-            context.market_payload = {"available": False, "context_allowed": True, "reason": "error"}
-            return f"Market backdrop not available: {e}"
-    return market_summary(context.market_payload)
 
 
 async def invoke_reporter_internal(job_id: str) -> str:
@@ -279,22 +232,10 @@ async def invoke_retirement_internal(job_id: str) -> str:
     return "Retirement agent completed successfully. Retirement projections have been calculated and saved."
 
 
-
-@function_tool
-async def invoke_market_context(wrapper: RunContextWrapper[PlannerContext]) -> str:
-    """Save today's index-level market backdrop for this job. Call it before invoke_reporter."""
-    wrapper.context.calls.append("invoke_market_context")
-    return await invoke_market_context_internal(wrapper.context)
-
 @function_tool
 async def invoke_reporter(wrapper: RunContextWrapper[PlannerContext]) -> str:
     """Invoke the Report Writer agent to generate portfolio analysis narrative."""
     wrapper.context.calls.append("invoke_reporter")
-    # Guard: the Reporter reads jobs.market_payload, so make sure it exists
-    # even if the model skipped invoke_market_context
-    if wrapper.context.market_payload is None:
-        logger.info("Planner: invoke_reporter called before invoke_market_context; building the backdrop first")
-        await invoke_market_context_internal(wrapper.context)
     return await invoke_reporter_internal(wrapper.context.job_id)
 
 @function_tool
@@ -325,7 +266,6 @@ def create_agent(job_id: str, portfolio_summary: Dict[str, Any], db):
     model = LitellmModel(model=f"bedrock/{model_id}")
 
     tools = [
-        invoke_market_context,
         invoke_reporter,
         invoke_charter,
         invoke_retirement,

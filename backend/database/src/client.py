@@ -6,6 +6,7 @@ Provides a simple interface for database operations
 import boto3
 import json
 import os
+import time
 from typing import List, Dict, Any, Optional, Tuple
 from datetime import date, datetime
 from decimal import Decimal
@@ -21,6 +22,43 @@ except ImportError:
     pass  # dotenv not installed, continue without it
 
 logger = logging.getLogger(__name__)
+
+RESUMING = "DatabaseResumingException"
+RESUME_WAITS = (2, 3, 5, 5, 5, 5, 5, 5, 5)  # seconds; a paused cluster is usually back in about 15
+
+
+class ResumingClient:
+    """The rds-data client, waiting while a paused Aurora cluster wakes up.
+
+    With min_capacity = 0 the cluster pauses after a few idle minutes, and the
+    first call afterwards fails with DatabaseResumingException. Nothing has run
+    at that point, so repeating the call is safe.
+    """
+
+    def __init__(self, client, sleep=time.sleep):
+        self._client = client
+        self._sleep = sleep
+
+    def __getattr__(self, name):
+        attribute = getattr(self._client, name)
+        if not callable(attribute):
+            return attribute
+
+        def call(**kwargs):
+            for wait in (*RESUME_WAITS, None):
+                try:
+                    return attribute(**kwargs)
+                except ClientError as e:
+                    if wait is None or e.response["Error"]["Code"] != RESUMING:
+                        raise
+                    logger.info(f"Aurora is resuming; trying again in {wait}s")
+                    self._sleep(wait)
+
+        return call
+
+
+def data_api_client(region: str = None) -> ResumingClient:
+    return ResumingClient(boto3.client("rds-data", region_name=region or os.environ.get("DEFAULT_AWS_REGION", "us-east-1")))
 
 
 class DataAPIClient:
@@ -53,7 +91,7 @@ class DataAPIClient:
             )
 
         self.region = os.environ.get("DEFAULT_AWS_REGION", "us-east-1")
-        self.client = boto3.client("rds-data", region_name=self.region)
+        self.client = data_api_client(self.region)
 
     def execute(self, sql: str, parameters: List[Dict] = None) -> Dict:
         """

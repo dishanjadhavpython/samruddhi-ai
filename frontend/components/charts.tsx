@@ -397,13 +397,16 @@ function TreemapCell(props: TreemapNode) {
   if (depth !== 1 || width <= 0 || height <= 0) return <g />;
   const ink = labelOn(color as string);
   const showName = width > 56 && height > 30;
+  // Long fund names are cut to the tile; the tooltip has the full one
+  const room = Math.max(3, Math.floor((width - 20) / 7.4));
+  const text = String(name);
   const showWeight = width > 56 && height > 50;
   return (
     <g>
       <rect x={x + 1} y={y + 1} width={Math.max(0, width - 2)} height={Math.max(0, height - 2)} rx={8} fill={color as string} />
       {showName && (
         <text x={x + 10} y={y + 22} fill={ink} fontSize={13} fontWeight={650} style={{ fontFamily: "var(--font-sans)" }}>
-          {name}
+          {text.length > room ? `${text.slice(0, room - 1).trimEnd()}…` : text}
         </text>
       )}
       {showWeight && (

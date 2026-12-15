@@ -1,8 +1,8 @@
 """
 Run every eval suite and report a pass rate (plan section 8.7), CI style.
 
-    uv run run_evals.py                      # both suites
-    uv run run_evals.py --suite narrative    # one suite
+    uv run run_evals.py                      # the Reporter suite
+    uv run run_evals.py --suite narrative    # the daily market note (see PAUSED)
     uv run run_evals.py --min-pass-rate 0.9  # exit 1 below this
 
 Each suite runs in its own process (the Reporter and Signals agents both have
@@ -25,6 +25,9 @@ SUITES = {
     "reporter": ["eval_reporter.py"],
     "narrative": ["eval_narrative.py"],
 }
+# The market note isn't shown to users at present. Its suite needs the index
+# history that backend/market loads, so it runs only when asked for by name.
+PAUSED = {"narrative"}
 
 
 def run_suite(name: str, extra: list, out: Path) -> dict:
@@ -61,7 +64,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=[*SUITES, "all"], default="all")
     parser.add_argument("--min-pass-rate", type=float, default=0.9)
-    parser.add_argument("--concurrency", default="4")
+    parser.add_argument("--concurrency", default="3")  # Nova Pro throttles above this
     parser.add_argument("--no-publish", action="store_true", help="don't update frontend/public/evals/latest.json")
     args = parser.parse_args()
 
@@ -70,7 +73,7 @@ def main():
     load_dotenv(HERE.parent.parent / ".env", override=True)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     run_dir = HERE / "results"
-    names = list(SUITES) if args.suite == "all" else [args.suite]
+    names = [n for n in SUITES if n not in PAUSED] if args.suite == "all" else [args.suite]
     runs = {name: run_suite(name, ["--concurrency", args.concurrency], run_dir / f"{name}.json") for name in names}
 
     summary = public_summary(runs, stamp)

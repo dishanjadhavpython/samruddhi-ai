@@ -2,6 +2,8 @@
 
 Prepared 27 September 2026 for the Samruddhi AI project owner.
 
+> **Status, 15 Dec 2026.** The market page, daily market note, Nifty 50 comparison and lump sum explorer (phases 2 to 4) were removed from the app at the owner's request, and the app moved to a new AWS account in ap-southeast-2. `backend/market`, `backend/signals` and `terraform/10_market` stay in the repo, undeployed. What carries on: delayed prices (phase 5, now with its DynamoDB tables in `terraform/9_pricer`), the ledger and returns, the compliance layer, evals and the audit log. Section 10 (regulation and data licensing) still applies in full. The text below describes the plan as it was.
+>
 > **Status, 28 Sep 2026 (evening).** Phases 0 to 5 are built and deployed. Only data and decisions remain: the NSE Indices P/E, P/B and TRI downloads (so the valuation dial is still empty), a data licence before any public launch (section 10.4), and decisions 1, 2, 5 and 7 in section 13.
 >
 > Phase 5 as built:

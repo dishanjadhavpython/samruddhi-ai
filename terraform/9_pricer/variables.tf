@@ -23,7 +23,7 @@ variable "enable_scheduler" {
   description = <<-EOT
     Feature flag for the EventBridge schedules that trigger the Pricer Lambda:
     every 5 minutes during the NSE session (09:15-15:45 IST), plus end-of-day
-    (16:15) and NAV (23:30) runs, Mon-Fri.
+    (16:15) and NAV (23:30) runs, Mon-Fri, and foreign closes (06:45) Mon-Sat.
     Defaults to false so a plain `terraform apply` deploys the Lambda
     (invokable manually/for testing) but does NOT start making scheduled
     calls until you explicitly set this to true.

@@ -48,10 +48,10 @@ def setup_test_data(db):
         
         # Add some positions
         positions = [
-            {'symbol': 'SPY', 'quantity': 100},
-            {'symbol': 'QQQ', 'quantity': 50},
-            {'symbol': 'BND', 'quantity': 200},
-            {'symbol': 'VTI', 'quantity': 75}
+            {'symbol': 'NIFTYBEES', 'quantity': 100},
+            {'symbol': 'ITBEES', 'quantity': 50},
+            {'symbol': 'GOLDBEES', 'quantity': 200},
+            {'symbol': 'RELIANCE', 'quantity': 75}
         ]
         
         for pos in positions:

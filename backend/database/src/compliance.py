@@ -18,7 +18,7 @@ from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 import boto3
 
-from .guardrails import FALLBACK_NARRATIVE, NarrativeFacts, validate_narrative
+from .guardrails import FALLBACK_NARRATIVE, NarrativeFacts, validate_narrative, without_thinking
 from .scores import narrative_scores
 
 logger = logging.getLogger(__name__)
@@ -73,7 +73,7 @@ async def checked_narrative(
     Returns (text, audit) where audit records both checks for the saved payload.
     The disclosure is not added here; callers append it with with_disclosure.
     """
-    text = await generate(None)
+    text = without_thinking(await generate(None))
     # drafts and history are for the audit log (src/audit.py); callers save
     # only guardrail, compliance, attempts and outcome on their payloads
     audit: Dict = {"attempts": 1, "drafts": [text], "history": []}
@@ -97,7 +97,7 @@ async def checked_narrative(
             feedback = review_feedback(result) if verdict == "rewrite" else None
         audit["history"].append({"attempt": attempt, "guardrail": audit["guardrail"], "compliance": audit["compliance"]})
         if attempt == 1 and (not check.passed or feedback is not None):
-            text = await generate(feedback)
+            text = without_thinking(await generate(feedback))
             audit["attempts"] = 2
             audit["drafts"].append(text)
         else:

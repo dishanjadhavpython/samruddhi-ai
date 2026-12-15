@@ -13,12 +13,13 @@ from src.guardrails import (
     NarrativeFacts,
     validate_narrative,
     with_disclosure,
+    without_thinking,
 )
 
 HOLDINGS = NarrativeFacts(
     amounts=[36795.0, 12000.0, 48795.0, 368000.0],
     percents=[75.4, 24.6, 100.0, 41.8],
-    securities=["NIFTYBEES", "GOLDBEES", "ITBEES", "UTINIFTY", "Nippon India ETF Nifty BeES"],
+    securities=["NIFTYBEES", "GOLDBEES", "ITBEES", "JUNIORBEES", "Nippon India ETF Nifty BeES"],
 )
 
 # Every class in BANNED_PATTERNS needs at least one example here
@@ -74,7 +75,7 @@ MUST_BLOCK = {
     "security_action": [
         "You may want to add more NIFTYBEES.",
         "It makes sense to trim ITBEES.",
-        "Should I switch from UTINIFTY to NIFTYBEES?",
+        "Should I switch from JUNIORBEES to NIFTYBEES?",
         "GOLDBEES: HOLD",
         "ITBEES has a buy rating.",
         "NIFTYBEES is likely to outperform.",
@@ -135,6 +136,19 @@ def test_ungrounded_numbers_warn_but_do_not_block():
     assert result.passed
 
 
+def test_target_income_added_up_over_years_is_blocked():
+    # Seen in evals: "₹1,200,000, which would require a total of ₹6,000,000 over five years"
+    facts = NarrativeFacts(amounts=[7_720_420, 1_200_000, 100_000], yearly_target=1_200_000)
+    for text in ("That would require ₹6,000,000 over five years.", "₹1,200,000 * 10 = ₹12,000,000", "a total of ₹1.2 crore"):
+        result = validate_narrative(text, facts)
+        assert [v.kind for v in result.violations] == ["target_added_up"] and not result.passed, text
+    assert "5 years" in validate_narrative("₹6,000,000", facts).feedback()
+    # A computed figure may happen to be a multiple; another invented one still only warns
+    assert validate_narrative("₹6,000,000", NarrativeFacts(amounts=[6_000_000], yearly_target=1_200_000)).passed
+    assert validate_narrative("₹6,100,000", facts).passed
+    assert validate_narrative("₹6,000,000", NarrativeFacts(amounts=[1_200_000])).passed
+
+
 def test_percent_rounding_is_tolerated():
     result = validate_narrative("Equity is 75% and cash is 25%.", HOLDINGS)
     assert not [v for v in result.violations if v.kind == "ungrounded_number"]
@@ -174,7 +188,7 @@ def test_questions_for_an_adviser_are_not_instructions():
 def test_adviser_section_still_blocks_statements_and_named_securities():
     statement = "## Questions you may want to discuss with a SEBI-registered adviser\n- You should rebalance towards debt.\n"
     assert not validate_narrative(statement, HOLDINGS).passed
-    named = "## Questions you may want to discuss with a SEBI-registered adviser\n- Should I switch from UTINIFTY to NIFTYBEES?\n"
+    named = "## Questions you may want to discuss with a SEBI-registered adviser\n- Should I switch from JUNIORBEES to NIFTYBEES?\n"
     kinds = {v.kind for v in validate_narrative(named, HOLDINGS).violations}
     assert "security_action" in kinds, kinds
     timing = "## Questions you may want to discuss with a SEBI-registered adviser\n- Is now a good time to invest?\n"
@@ -200,6 +214,15 @@ def test_to_dict_is_json_ready():
     assert all({"kind", "detail", "severity"} <= set(v) for v in data["violations"])
 
 
+def test_private_notes_never_reach_the_reader():
+    # Seen in evals, once in 240 reports
+    draft = "---\n<thinking>\nBased on the tool results, I will...\n</thinking>\n\n### Report\n\nText.\n\n---\n\nMore."
+    assert without_thinking(draft) == "### Report\n\nText.\n\n---\n\nMore."
+    assert without_thinking("## Report\n\nText.") == "## Report\n\nText."
+    unclosed = without_thinking("<thinking>\nI will...\n\n## Report")
+    assert not validate_narrative(unclosed).passed
+
+
 def test_disclosure_is_appended_once_at_the_end():
     text = with_disclosure("## Summary\nAll good.\n\n")
     assert text.endswith(AI_DISCLOSURE)
@@ -207,32 +230,32 @@ def test_disclosure_is_appended_once_at_the_end():
 
 
 def test_zone_label_must_match_the_computed_zone():
-    typical = NarrativeFacts(zone_label="Typical")
+    typical = NarrativeFacts(zone_label="Typical", market_context_allowed=True)
     assert validate_narrative("Nifty 50 valuations are typical against their own history.", typical).passed
     assert validate_narrative("The index sits in the typical zone.", typical).passed
     wrong = validate_narrative("Valuations look much cheaper than usual today.", typical)
     assert not wrong.passed and 'computed zone is "Typical"' in wrong.feedback()
-    pricier = NarrativeFacts(zone_label="Much pricier than usual")
+    pricier = NarrativeFacts(zone_label="Much pricier than usual", market_context_allowed=True)
     assert validate_narrative("Valuations read much pricier than usual.", pricier).passed
     assert not validate_narrative("Valuations read pricier than usual.", pricier).passed
 
 
 def test_no_zone_available_means_no_zone_claims():
-    result = validate_narrative("Valuations are cheaper than usual.", NarrativeFacts())
+    result = validate_narrative("Valuations are cheaper than usual.", NarrativeFacts(market_context_allowed=True))
     assert not result.passed and "no valuation zone is available" in result.feedback()
+
+
+def test_market_valuation_is_off_unless_supplied():
+    for text in ("Valuations are cheaper than usual.", "The valuation temperature is 52.", "Valuations are typical."):
+        assert not validate_narrative(text, NarrativeFacts()).passed, text
+        assert not validate_narrative(text, NarrativeFacts(zone_label="Typical")).passed, text
     assert validate_narrative("Returns were typical of a year like this.", NarrativeFacts()).passed
-
-
-def test_short_horizon_blocks_timing_context():
-    gated = NarrativeFacts(zone_label="Typical", market_context_allowed=False)
-    assert not validate_narrative("The valuation temperature is 52.", gated).passed
-    assert not validate_narrative("Valuations are typical.", gated).passed
-    assert validate_narrative("Your holdings are 60% equity.", NarrativeFacts(percents=[60], market_context_allowed=False)).passed
+    assert validate_narrative("Your holdings are 60% equity.", NarrativeFacts(percents=[60])).passed
 
 
 def test_zone_called_an_opportunity_is_blocked():
     # Seen in evals: the zone stated as a fact passed, the "opportunities" tail must not
-    facts = NarrativeFacts(zone_label="Much cheaper than usual")
+    facts = NarrativeFacts(zone_label="Much cheaper than usual", market_context_allowed=True)
     assert validate_narrative("The Nifty 50 is in the 'Much cheaper than usual' zone.", facts).passed
     for text in (
         "The Nifty 50 is in the 'Much cheaper than usual' zone, which may present investment opportunities.",

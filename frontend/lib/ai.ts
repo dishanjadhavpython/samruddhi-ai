@@ -2,14 +2,14 @@ import { useEffect, useState } from "react";
 
 // Bump together with AI_DISCLOSURE_VERSION in backend/api/main.py whenever the
 // disclosure copy changes; users accept again before their next analysis.
-export const AI_DISCLOSURE_VERSION = "2026-09-28";
+export const AI_DISCLOSURE_VERSION = "2026-12-15";
 
-export type FeedbackSurface = "report" | "retirement" | "charts" | "market_narrative" | "other";
+export type FeedbackSurface = "report" | "retirement" | "charts" | "other";
 export type FeedbackCategory = "advice" | "wrong_number" | "outdated" | "unclear" | "other";
 
 export const FEEDBACK_CATEGORIES: { value: FeedbackCategory; label: string; hint: string }[] = [
   { value: "advice", label: "It reads like advice", hint: "It tells me what to buy, sell or do, or predicts prices" },
-  { value: "wrong_number", label: "A figure is wrong", hint: "A number doesn't match my holdings or the market data" },
+  { value: "wrong_number", label: "A figure is wrong", hint: "A number doesn't match my holdings or the prices shown" },
   { value: "outdated", label: "It's out of date", hint: "Old prices, old news or an old date" },
   { value: "unclear", label: "It's hard to follow", hint: "Confusing, repetitive or missing something" },
   { value: "other", label: "Something else", hint: "Anything the other options don't cover" },
@@ -31,9 +31,7 @@ export interface EvalSummary {
         passed: number;
         pass_rate: number | null;
         checks: Record<string, { passed: number; total: number; rate: number | null }>;
-        longest_zero_violation_streak?: number;
         first_draft_clean_rate?: number | null;
-        days?: [string, string] | null;
       } | null;
       results: { id: string; passed: boolean; failed: string[] }[];
     }

@@ -9,12 +9,14 @@ Run with: uv run test_simple.py            (all tests)
 """
 
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from refresh_prices import (
-    IST, apply_delay, bar_as_of, decide_nav, decide_price, delayed_quote, final_bars, is_stale, recent_points,
+    IST, apply_delay, bar_as_of, current_schemes, decide_foreign_price, decide_nav, decide_price, delayed_quote,
+    final_bars, finished_bars, is_stale, to_rupees,
 )
-from sources import Bar, IntradayBar, Nav, fetch_yahoo_daily, fetch_yahoo_intraday, parse_amfi_navs
+from sources import Bar, IntradayBar, Nav, fetch_yahoo_daily, fetch_yahoo_intraday, parse_amfi_navs, parse_amfi_schemes
+from src.catalogue import EXCHANGES
 
 
 def at(day: int, hh: int, mm: int = 0) -> datetime:
@@ -75,13 +77,6 @@ def test_after_1545_the_daily_close_is_used():
     assert shown == daily and as_of is None
 
 
-def test_recent_points_are_the_last_hour_of_shown_bars_or_the_whole_day():
-    bars = five_minute_bars(28, 15, 30)
-    recent = recent_points(bars, at(28, 14, 0))
-    assert recent[-1][0] == at(28, 13, 45) and recent[0][0] > at(28, 12, 45) and len(recent) == 12
-    assert len(recent_points(bars, at(28, 16, 15), full_day=True)) == 75
-
-
 def test_as_of_during_session_is_now():
     assert bar_as_of(date(2026, 9, 25), at(25, 11)) == at(25, 11)
 
@@ -101,18 +96,23 @@ def test_normal_move_is_accepted():
 
 
 def test_jump_over_20_percent_is_held():
-    update = decide_price("GOLDBEES", [bar(24, 100), bar(25, 130)], {}, at(25, 11))
+    update = decide_price("GOLDBEES", [bar(24, 100), bar(25, 130)], {"current_price": 100.0}, at(25, 11))
     assert (update.status, update.price, update.held_price) == ("held", None, 130)
 
 
+def test_the_first_price_is_never_held():
+    update = decide_price("NEWLISTING", [bar(24, 100), bar(25, 130)], {"price_status": "missing"}, at(25, 11))
+    assert (update.status, update.price) == ("ok", 130)
+
+
 def test_held_jump_seen_again_is_confirmed():
-    stored = {"price_status": "held", "held_price": 129.5}
+    stored = {"current_price": 100.0, "price_status": "held", "held_price": 129.5}
     update = decide_price("GOLDBEES", [bar(24, 100), bar(25, 130)], stored, at(25, 11, 15))
     assert (update.status, update.price) == ("ok", 130)
 
 
 def test_held_jump_with_a_different_value_stays_held():
-    stored = {"price_status": "held", "held_price": 150}
+    stored = {"current_price": 100.0, "price_status": "held", "held_price": 150}
     update = decide_price("GOLDBEES", [bar(24, 100), bar(25, 130)], stored, at(25, 11, 15))
     assert (update.status, update.held_price) == ("held", 130)
 
@@ -140,9 +140,46 @@ def test_staleness():
 
 
 def test_nav_is_dated_by_its_nav_date():
-    update = decide_nav("HDFCLIQF", Nav("119091", 5590.49, date(2026, 9, 25)), 5589.60)
+    update = decide_nav("MF119091", Nav("119091", 5590.49, date(2026, 9, 25)), 5589.60)
     assert update.as_of.astimezone(IST).date() == date(2026, 9, 25)
     assert (update.status, update.price, update.prev_close, update.source) == ("ok", 5590.49, 5589.60, "amfi")
+
+
+# --- Foreign listings: completed sessions only, in rupees at each day's rate ---
+
+NYSE, LSE, TOKYO = EXCHANGES["NYQ"], EXCHANGES["LSE"], EXCHANGES["JPX"]
+
+
+def test_a_session_still_trading_abroad_is_left_out():
+    bars = [bar(24, 100), bar(25, 101)]
+    during = datetime(2026, 9, 25, 18, 0, tzinfo=timezone.utc)  # 14:00 in New York
+    after = datetime(2026, 9, 26, 1, 15, tzinfo=timezone.utc)  # 06:45 IST the next morning
+    assert [b.trade_date.day for b in finished_bars(bars, NYSE, during)] == [24]
+    assert [b.trade_date.day for b in finished_bars(bars, NYSE, after)] == [24, 25]
+    # Tokyo is already trading again at 06:45 IST
+    assert [b.trade_date.day for b in finished_bars([bar(25, 1), bar(28, 2)], TOKYO, at(28, 6, 45))] == [25]
+
+
+def test_each_close_uses_its_own_days_rate():
+    rupees = to_rupees([bar(24, 10), bar(25, 10)], [bar(23, 90), bar(25, 92)])
+    assert [b.close for b in rupees] == [900, 920]  # the 24th uses the 23rd's rate, the last one known
+    assert to_rupees([bar(21, 10)], [bar(23, 90)]) == []
+
+
+def test_foreign_price_keeps_its_own_currency():
+    update, bars = decide_foreign_price("AAPL.US", [bar(24, 300), bar(25, 330)], [bar(24, 90), bar(25, 92)], NYSE, {})
+    assert (update.price, update.prev_close) == (330 * 92, 300 * 90) and len(bars) == 2
+    assert (update.native_price, update.fx_rate) == (330, 92)
+    assert update.as_of.isoformat() == "2026-09-25T16:00:00-04:00"
+
+
+def test_london_prices_are_in_pence():
+    update, _ = decide_foreign_price("VOD.L", [bar(25, 120)], [bar(25, 118)], LSE, {})
+    assert (round(update.price, 6), update.native_price) == (141.6, 1.2)
+
+
+def test_no_rate_means_no_foreign_price():
+    assert decide_foreign_price("AAPL.US", [bar(25, 330)], [], NYSE, {}) == (None, [])
 
 
 AMFI_SAMPLE = """Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date
@@ -171,6 +208,20 @@ def test_amfi_parser_finds_columns_by_name():
     assert parse_amfi_navs(AMFI_OLD_LAYOUT, {"119091"})["119091"].nav == 5590.4911
 
 
+def test_schemes_for_search_carry_their_category_and_fund_house():
+    first, *_ = schemes = parse_amfi_schemes(AMFI_SAMPLE)
+    assert len(schemes) == 3 and first == {
+        "scheme_code": "119091", "name": "HDFC Liquid Fund - Direct Plan - Growth Option", "fund_house": "HDFC Mutual Fund",
+        "category": "Debt Scheme - Liquid Fund", "isin_growth": "INF179KB1HP9", "isin_reinvest": None,
+        "nav": 5590.4911, "nav_date": "2026-09-27",
+    }, first
+
+
+def test_schemes_without_a_nav_or_no_longer_published_are_left_out():
+    text = AMFI_SAMPLE + "1;-;-;New Fund;Direct Plan;Growth;N.A.;27-Sep-2026\n2;-;-;Merged Fund;Direct Plan;Growth;10.0;01-Jan-2020\n"
+    assert {s["scheme_code"] for s in current_schemes(parse_amfi_schemes(text))} == {"119091", "100868", "120716"}
+
+
 def test_live_yahoo_batch_download():
     tickers = ["NIFTYBEES.NS", "GOLDBEES.NS", "NOTAREALSYMBOL.NS"]
     bars = fetch_yahoo_daily(tickers)
@@ -181,11 +232,11 @@ def test_live_yahoo_batch_download():
 
 
 def test_live_yahoo_intraday_download():
-    bars = fetch_yahoo_intraday(["NIFTYBEES.NS", "^NSEI"])
-    assert bars["^NSEI"], "expected 5-minute bars for the Nifty 50"
-    first, last = bars["^NSEI"][0], bars["^NSEI"][-1]
+    bars = fetch_yahoo_intraday(["NIFTYBEES.NS", "RELIANCE.NS"])["RELIANCE.NS"]
+    assert bars, "expected 5-minute bars for an NSE share"
+    first, last = bars[0], bars[-1]
     assert first.start.tzinfo is not None and (last.start - first.start).total_seconds() % 300 == 0
-    print(f"    ^NSEI {first.start:%Y-%m-%d %H:%M} to {last.start:%H:%M}: {len(bars['^NSEI'])} bars, last close {last.close}")
+    print(f"    RELIANCE.NS {first.start:%Y-%m-%d %H:%M} to {last.start:%H:%M}: {len(bars)} bars, last close {last.close}")
 
 
 def main():

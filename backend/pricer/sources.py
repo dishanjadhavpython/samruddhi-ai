@@ -2,10 +2,11 @@
 Market data sources for the pricer. Network access lives here; the decisions
 about what to store live in refresh_prices.py.
 
-- Yahoo Finance (via yfinance): NSE-listed ETFs and stocks and the Nifty 50
-  and India VIX: one batched daily download and one 5-minute download per run. Personal/demo use only; a commercial launch needs an
-  NSE-authorised vendor (plans/realtime-market-intelligence.md, section 6).
-- AMFI NAVAll.txt: daily NAVs for open-ended mutual funds.
+- Yahoo Finance (via yfinance): listed shares and ETFs and exchange rates, in
+  one batched daily download and, for India, one 5-minute download per run.
+  Personal/demo use only; a commercial launch needs an NSE-authorised vendor
+  (plans/realtime-market-intelligence.md, section 6).
+- AMFI NAVAll.txt: every mutual fund scheme with its latest NAV.
 """
 
 import csv
@@ -14,10 +15,12 @@ import logging
 import os
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Dict, Iterable, List
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import requests
 import yfinance
+
+from src.catalogue import fund_name
 
 logger = logging.getLogger(__name__)
 
@@ -60,16 +63,8 @@ def _num(value) -> float:
     return float(value) if value == value else None  # NaN -> None
 
 
-def fetch_yahoo_daily(tickers: Iterable[str], period: str = "10d") -> Dict[str, List[Bar]]:
-    """Daily bars per ticker, oldest first, from one batched download.
-
-    During the NSE session the last bar is today's, and its close is the
-    latest (delayed) traded price. Tickers Yahoo doesn't know come back empty.
-    """
-    tickers = sorted(set(tickers))
-    if not tickers:
-        return {}
-
+def _daily_bars(tickers: List[str], period: str) -> Tuple[Dict[str, List[Bar]], Optional[date]]:
+    """Daily bars per ticker from one batched download, and the newest date in it."""
     frame = yfinance.download(
         tickers,
         period=period,
@@ -99,6 +94,28 @@ def fetch_yahoo_daily(tickers: Iterable[str], period: str = "10d") -> Dict[str, 
             )
             for index, row in rows.iterrows()
         ]
+    newest = frame.index[-1].date() if frame is not None and not frame.empty else None
+    return bars, newest
+
+
+def fetch_yahoo_daily(tickers: Iterable[str], period: str = "10d") -> Dict[str, List[Bar]]:
+    """Daily bars per ticker, oldest first.
+
+    During the NSE session the last bar is today's, and its close is the
+    latest (delayed) traded price. Tickers Yahoo doesn't know come back empty.
+    """
+    tickers = sorted(set(tickers))
+    if not tickers:
+        return {}
+    bars, newest = _daily_bars(tickers, period)
+
+    # Overnight, Yahoo blanks the last session of Asian markets in a longer
+    # request but still returns it when asked for that one day
+    behind = [t for t in tickers if bars[t] and bars[t][-1].trade_date < newest]
+    if behind:
+        latest, _ = _daily_bars(behind, "1d")
+        for ticker in behind:
+            bars[ticker] += [b for b in latest[ticker] if b.trade_date > bars[ticker][-1].trade_date]
     return bars
 
 
@@ -185,11 +202,76 @@ def parse_amfi_navs(text: str, scheme_codes: Iterable[str]) -> Dict[str, Nav]:
     return latest
 
 
+def _isin(text: str) -> Optional[str]:
+    text = text.strip().upper()
+    return text if len(text) == 12 and text.isalnum() else None
+
+
+def parse_amfi_schemes(text: str) -> List[Dict]:
+    """Every scheme in NAVAll.txt that has a NAV, for fund search.
+
+    Heading lines have no semicolons: "Open Ended Schemes(Debt Scheme - Liquid
+    Fund)" sets the category and "HDFC Mutual Fund" the fund house for the rows
+    below them.
+    """
+    reader = csv.reader(io.StringIO(text), delimiter=";")
+    columns = {name.strip(): i for i, name in enumerate(next(reader))}
+    isin_cols = [i for name, i in columns.items() if name.startswith("ISIN")]
+    needed = max(columns["Scheme Name"], columns["Net Asset Value"], columns["Date"])
+    category = fund_house = None
+    schemes: List[Dict] = []
+    for row in reader:
+        if len(row) <= needed:
+            heading = ";".join(row).strip()
+            if heading.endswith(")") and "Scheme" in heading.split("(", 1)[0]:
+                category = heading.split("(", 1)[1][:-1].strip()
+            elif heading:
+                fund_house = heading
+            continue
+
+        def cell(name: str) -> str:
+            return row[columns[name]].strip() if name in columns else ""
+
+        try:
+            nav = float(cell("Net Asset Value"))
+            nav_date = datetime.strptime(cell("Date"), "%d-%b-%Y").date()
+        except ValueError:
+            continue  # "N.A.": no NAV yet
+        isins = [_isin(row[i]) for i in isin_cols] + [None, None]
+        schemes.append({
+            "scheme_code": cell("Scheme Code"), "name": fund_name(cell("Scheme Name"), cell("Plan"), cell("Option")),
+            "fund_house": fund_house, "category": category, "isin_growth": isins[0], "isin_reinvest": isins[1],
+            "nav": nav, "nav_date": nav_date.isoformat(),
+        })
+    return schemes
+
+
+# AMFI's "mf" code per fund house, for the history report. Found by asking the
+# report for codes 1 to 90 on 15 Dec 2026; add a line when a new fund house starts.
+AMFI_FUND_HOUSES = {
+    "360 ONE Mutual Fund": 62, "Abakkus Mutual Fund": 85, "Aditya Birla Sun Life Mutual Fund": 3,
+    "AlphaGrep Mutual Fund": 86, "Angel One Mutual Fund": 80, "Axis Mutual Fund": 53, "Bajaj Finserv Mutual Fund": 75,
+    "Bandhan Mutual Fund": 48, "Bank of India Mutual Fund": 46, "Baroda BNP Paribas Mutual Fund": 4,
+    "Canara Robeco Mutual Fund": 32, "Capitalmind Mutual Fund": 81, "Choice Mutual Fund": 84, "DSP Mutual Fund": 6,
+    "Edelweiss Mutual Fund": 47, "Franklin Templeton Mutual Fund": 27, "Groww Mutual Fund": 63, "HDFC Mutual Fund": 9,
+    "HSBC Mutual Fund": 37, "Helios Mutual Fund": 76, "ICICI Prudential Mutual Fund": 20, "ITI Mutual Fund": 70,
+    "Invesco Mutual Fund": 42, "JM Financial Mutual Fund": 16, "Jio BlackRock Mutual Fund": 82,
+    "Kotak Mahindra Mutual Fund": 17, "LIC Mutual Fund": 18, "Lakshya Mutual Fund": 88,
+    "Mahindra Manulife Mutual Fund": 69, "Mirae Asset Mutual Fund": 45, "Monarch Mutual Fund": 89,
+    "Motilal Oswal Mutual Fund": 55, "NJ Mutual Fund": 73, "Navi Mutual Fund": 54, "Nippon India Mutual Fund": 21,
+    "Old Bridge Mutual Fund": 78, "PGIM India Mutual Fund": 58, "PPFAS Mutual Fund": 64, "Quantum Mutual Fund": 41,
+    "SBI Mutual Fund": 22, "Samco Mutual Fund": 74, "Shriram Mutual Fund": 67, "Sundaram Mutual Fund": 33,
+    "Tata Mutual Fund": 25, "Taurus Mutual Fund": 26, "The Wealth Company Mutual Fund": 83, "Trust Mutual Fund": 72,
+    "UTI Mutual Fund": 28, "Unifi Mutual Fund": 79, "Union Mutual Fund": 61, "WhiteOak Capital Mutual Fund": 71,
+    "Zerodha CASE Mutual Fund": 77, "quant Mutual Fund": 13,
+}
+AMFI_HISTORY_DAYS = 90  # the longest span one report covers
+
 AMFI_HISTORY_URL = "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx"
 
 
-def fetch_amfi_nav_history(fund_house: str, start: date, end: date, scheme_codes: Iterable[str]) -> List[Nav]:
-    """NAV history for one fund house (AMFI's "mf" code) between two dates, inclusive."""
+def fetch_amfi_nav_history(fund_house: int, start: date, end: date, scheme_codes: Iterable[str]) -> List[Nav]:
+    """NAV history for one fund house (AMFI_FUND_HOUSES) between two dates at most 90 days apart, inclusive."""
     response = requests.get(
         AMFI_HISTORY_URL,
         params={"mf": fund_house, "tp": "1", "frmdt": start.strftime("%d-%b-%Y"), "todt": end.strftime("%d-%b-%Y")},
@@ -200,10 +282,8 @@ def fetch_amfi_nav_history(fund_house: str, start: date, end: date, scheme_codes
     return parse_amfi_nav_rows(response.text, scheme_codes)
 
 
-def fetch_amfi_navs(scheme_codes: Iterable[str]) -> Dict[str, Nav]:
-    scheme_codes = set(scheme_codes)
-    if not scheme_codes:
-        return {}
+def fetch_amfi_file() -> str:
+    """NAVAll.txt: about 2 MB, one row per scheme."""
     response = requests.get(AMFI_NAV_URL, timeout=60, headers={"User-Agent": "samruddhi-ai-pricer"})
     response.raise_for_status()
-    return parse_amfi_navs(response.text, scheme_codes)
+    return response.text

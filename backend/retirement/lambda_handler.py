@@ -290,7 +290,7 @@ if __name__ == "__main__":
                             }
                         },
                         {
-                            "symbol": "HDFCLIQF",
+                            "symbol": "MF119091",
                             "quantity": 100,
                             "instrument": {
                                 "name": "HDFC Liquid Fund",

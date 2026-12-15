@@ -59,7 +59,6 @@ output "setup_instructions" {
     
     💰 Cost Management:
     - Current scaling: ${var.min_capacity} - ${var.max_capacity} ACUs
-    - Estimated cost: ~$43/month minimum
-    - To pause: Set min_capacity to 0 (cluster will pause after 5 minutes of inactivity)
+    - ${var.min_capacity == 0 ? "Pauses after 5 idle minutes; billed only while awake" : "Always on: billed at least ${var.min_capacity} ACUs every hour"}
   EOT
 }

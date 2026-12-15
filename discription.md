@@ -1,14 +1,14 @@
 # Samruddhi AI
 
-Samruddhi AI is a multi-agent, enterprise-grade SaaS portfolio analytics platform for Indian investors, running in production on AWS. It delivers automated equity portfolio analysis, retirement projections, market context and market research through a team of seven specialized AI agents that collaborate via serverless orchestration on AWS.
+Samruddhi AI is a multi-agent, enterprise-grade SaaS portfolio analytics platform for Indian investors, running in production on AWS. It delivers automated equity portfolio analysis, retirement projections and market research through a team of specialized AI agents that collaborate via serverless orchestration on AWS.
 
 ## What It Does
 
-Samruddhi AI helps users understand their equity portfolios by generating insight-rich reports and charts. Users authenticate through Clerk, record their holdings and transactions (by hand or from a broker CSV), and receive AI-driven analysis covering instrument classification, portfolio performance, visual charting, retirement outlook, market context and research, all backed by a real, isolated-per-user database. It describes and explains; it does not give investment advice.
+Samruddhi AI helps users understand their equity portfolios by generating insight-rich reports and charts. Users authenticate through Clerk, record their holdings and transactions (any listed company, mutual fund or asset of their own, by hand or from a broker CSV), and receive AI-driven analysis covering instrument classification, portfolio performance, visual charting, retirement outlook and research, all backed by a real, isolated-per-user database. It describes and explains; it does not give investment advice.
 
 ## Architecture
 
-- **Multi-Agent System**: Planner (orchestrator), Tagger (instrument classification), Reporter (portfolio analysis), Charter (visualizations), Retirement (projections), Compliance Checker (reviews every AI-written text) and Signals (daily market note) agents, built with the OpenAI Agents SDK and coordinated over SQS.
+- **Multi-Agent System**: Planner (orchestrator), Tagger (instrument classification), Reporter (portfolio analysis), Charter (visualizations), Retirement (projections) and Compliance Checker (reviews every AI-written text) agents, built with the OpenAI Agents SDK and coordinated over SQS.
 - **Research Agent**: An autonomous Lambda container using AWS Bedrock (Nova Pro model) with Playwright MCP for live web research, scheduled twice each weekday via EventBridge.
 - **LLM Backbone**: AWS Bedrock Nova Pro accessed through LiteLLM, chosen over Claude Sonnet for more permissive rate limits at scale.
 - **Vector Storage**: S3 Vectors combined with a SageMaker Serverless embedding endpoint (HuggingFace all-MiniLM-L6-v2), offering roughly 90% cost savings over traditional vector databases like OpenSearch.

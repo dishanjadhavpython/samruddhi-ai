@@ -14,8 +14,9 @@ variable "aurora_secret_arn" {
 }
 
 variable "vector_bucket" {
-  description = "S3 Vectors bucket name from Part 3"
+  description = "S3 Vectors bucket name from Part 3; empty means there is no knowledge base, and reports leave research out"
   type        = string
+  default     = ""
 }
 
 variable "bedrock_model_id" {
@@ -62,6 +63,13 @@ variable "openai_api_key" {
   default     = ""
   sensitive   = true
 }
+
+variable "enable_market_note" {
+  description = "Deploy the Signals agent, which writes the daily market note (needs 10_market)"
+  type        = bool
+  default     = false
+}
+
 # Audit log bucket (terraform/11_audit). Empty means samruddhi-audit-<account id>.
 variable "audit_bucket" {
   description = "Audit log bucket name; leave empty for samruddhi-audit-<account id>"

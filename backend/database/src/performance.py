@@ -2,9 +2,8 @@
 The Performance view's numbers (GET /api/portfolio/performance).
 
 A pure function over data the API has already loaded: the user's ledger
-rows, current prices, daily closes and a Nifty 50 series. It measures the
-user's own holdings (not the cash beside them) and compares them with the
-Nifty 50 bought and sold with the same rupees on the same dates.
+rows, current prices and daily closes. It measures the user's own holdings,
+not the cash beside them.
 
 Conventions, shown in the UI:
 - Returns over less than a year are absolute; XIRR (annualised) is given only
@@ -20,10 +19,8 @@ from .returns import (
     EPSILON,
     Series,
     Txn,
-    benchmark_path,
     holding_flows,
     replay,
-    same_flows_benchmark,
     value_history,
     xirr,
 )
@@ -32,11 +29,17 @@ RANGES = {"1m": 31, "3m": 92, "6m": 183, "1y": 366, "3y": 1096, "all": None}
 MAX_POINTS = 400
 XIRR_MIN_DAYS = 365
 
-INDEX_LABELS = {
-    "NIFTY50_TRI": ("Nifty 50 Total Return Index", "Includes dividends, like your holdings' returns."),
-    "NIFTY50": ("Nifty 50 (price index)",
-                "The price index leaves out dividends (about 1–1.5% a year), so the comparison flatters your holdings slightly."),
-}
+
+def own_asset_series(valuations: Series, txns: List[Txn]) -> Series:
+    """An own asset's daily values: what was paid for it, then each value its owner recorded.
+
+    Without the purchases its history would start at the first valuation, and
+    so would the whole portfolio's chart.
+    """
+    points = {t.trade_date: t.gross / t.quantity for t in txns
+              if t.txn_type in {"buy", "sell", "opening_balance"} and t.quantity > 0 and t.gross}
+    points.update(zip(valuations.dates, valuations.values))
+    return Series.of(points.items())
 
 
 def _gain(flows, end_value: float) -> Dict:
@@ -63,7 +66,6 @@ def compute(
     txns: List[Txn],
     current_prices: Dict[str, Optional[float]],
     closes: Dict[str, Series],
-    indices: Dict[str, Series],
     today: date,
     range_key: str = "1y",
     opening_estimates: Optional[List[str]] = None,
@@ -96,38 +98,19 @@ def compute(
     portfolio_xirr = xirr(flows + [(today, market_value)])
     totals = _gain(flows, market_value)
 
-    # Benchmark: the total return index when it covers every flow, else the price index
-    benchmark = None
-    for series_id in ("NIFTY50_TRI", "NIFTY50"):
-        index = indices.get(series_id)
-        if index and index.first <= since:
-            result = same_flows_benchmark(flows, index, today)
-            if result:
-                label, note = INDEX_LABELS[series_id]
-                bench_totals = _gain(flows, result["value"])
-                benchmark = {
-                    "id": series_id, "label": label, "note": note, "as_of": index.last.isoformat(),
-                    "value": _r(result["value"]), "gain": _r(bench_totals["gain"]),
-                    "abs_return_pct": _r(bench_totals["abs_return_pct"], 6),
-                    "xirr": _r(result["xirr"], 6) if period_days >= XIRR_MIN_DAYS else None,
-                    "series": index,
-                }
-                break
-
-    # Chart: from the later of the range start and the first day every measured holding has a close
+    # Chart: from the later of the range start and the first day everything held by then has a close.
+    # A holding whose prices start before it was bought doesn't hold the chart back.
     measured_symbols = sorted({t.symbol for t in measured})
-    first_close = max(closes[s].first for s in measured_symbols)
+    first_held = {s: min(t.trade_date for t in measured if t.symbol == s) for s in measured_symbols}
+    late_prices = [closes[s].first for s in measured_symbols if closes[s].first > first_held[s]]
     span = RANGES[range_key]
-    start = max(since, first_close, today - timedelta(days=span) if span else since)
+    start = max([since, today - timedelta(days=span) if span else since, *late_prices])
     days = sorted({d for s in measured_symbols for d in closes[s].dates if start <= d <= today})
     series_rows = []
     if days:
         history = value_history(measured, {s: closes[s] for s in measured_symbols}, days)
-        bench_path = benchmark_path(flows, benchmark["series"], days) if benchmark else [None] * len(days)
-        for row, bench in zip(history, bench_path):
-            if row["value"] is None:
-                continue
-            series_rows.append([row["d"].isoformat(), _r(row["value"]), _r(row["invested"]), _r(bench)])
+        series_rows = [[row["d"].isoformat(), _r(row["value"]), _r(row["invested"])]
+                       for row in history if row["value"] is not None]
 
     per_holding = []
     for symbol in measured_symbols:
@@ -151,8 +134,6 @@ def compute(
             "since": own_since.isoformat(),
         })
 
-    if benchmark:
-        benchmark.pop("series")
     return {
         "available": True,
         "as_of": today.isoformat(),
@@ -172,8 +153,7 @@ def compute(
             "xirr": _r(portfolio_xirr, 6) if period_days >= XIRR_MIN_DAYS else None,
             "xirr_min_days": XIRR_MIN_DAYS,
         },
-        "benchmark": benchmark,
-        "series": {"fields": ["d", "value", "invested", "benchmark"], "rows": _thin(series_rows)},
+        "series": {"fields": ["d", "value", "invested"], "rows": _thin(series_rows)},
         "holdings": per_holding,
         "coverage": {
             "holdings_total": len(holdings),

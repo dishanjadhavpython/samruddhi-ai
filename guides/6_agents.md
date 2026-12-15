@@ -66,7 +66,6 @@ Before starting, ensure you have:
 - Completed Guides 1-5 (all infrastructure deployed)
 - AWS CLI configured
 - Python with `uv` package manager installed
-- Docker Desktop running
 - Access to AWS Bedrock models in us-west-2
 
 ## Before we start - Context Engineering
@@ -275,7 +274,7 @@ uv run package_docker.py
 ```
 
 This script:
-1. Uses Docker to ensure Linux compatibility
+1. Has uv download Linux x86_64 wheels, so it works on any machine without Docker
 2. Packages each agent with its dependencies
 3. Creates zip files for Lambda deployment
 4. Takes 2-3 minutes total
@@ -319,7 +318,8 @@ aurora_cluster_arn = ""
 # Aurora secret ARN from Part 5 - populate with the secret from Part 5  
 aurora_secret_arn = ""
 
-# S3 Vectors bucket name from Part 3
+# S3 Vectors bucket name from Part 3. Leave it empty ("") if you skipped parts 2-4:
+# reports then leave out the research section
 vector_bucket = "samruddhi-vectors-123456789012"  # Replace with your account ID
 
 # Bedrock model configuration
@@ -330,10 +330,6 @@ bedrock_region = "us-west-2"
 
 # SageMaker endpoint name from Part 2
 sagemaker_endpoint = "samruddhi-embedding-endpoint"
-
-# Polygon API configuration (for real-time prices)
-polygon_api_key = "your_polygon_api_key_here"
-polygon_plan = "free"
 ```
 
 ## Step 6: Deploy Infrastructure

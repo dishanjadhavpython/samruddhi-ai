@@ -4,16 +4,15 @@ import {
   Bot,
   CheckCircle2,
   CircleDollarSign,
+  Eye,
   FileText,
   Flag,
   LayoutDashboard,
-  LineChart,
   LogOut,
   Menu,
   Plus,
   Search,
   Shapes,
-  Split,
   TrendingUp,
   X,
   XCircle,
@@ -26,9 +25,10 @@ import { isActive } from "../lib/agents";
 import { useAnalysis } from "../lib/analysis-context";
 import { formatDateTime, timeAgo } from "../lib/format";
 import { openCommandPalette } from "../lib/hooks";
-import { describeSession, formatMarketDate, isClosingPrice, istClock } from "../lib/market";
+import { describeSession, formatMarketDate, isClosingPrice, istClock, LiveQuote } from "../lib/market";
 import { useMarket } from "../lib/market-context";
 import { usePortfolio } from "../lib/portfolio-context";
+import { useWatchlist } from "../lib/watchlist-context";
 import CommandPalette from "./CommandPalette";
 import Disclosure from "./Disclosure";
 import { ReportProblemModal } from "./ReportProblem";
@@ -55,10 +55,9 @@ const portfolioNav = [
   { href: "/goals", label: "Goals", icon: Flag },
 ];
 
-// Index-level context lives in its own group, apart from the user's holdings
-const marketNav = [
-  { href: "/market", label: "Nifty 50", icon: LineChart },
-  { href: "/explore", label: "Lump sum or stagger", icon: Split },
+const discoverNav = [
+  { href: "/search", label: "Search", icon: Search },
+  { href: "/watchlist", label: "Watchlist", icon: Eye },
 ];
 
 const aiNav = [
@@ -153,6 +152,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const router = useRouter();
   const { user: clerkUser } = useUser();
   const { user, metrics } = usePortfolio();
+  const { items: watched } = useWatchlist();
   const { jobs, activeJob } = useAnalysis();
   const running = isActive(activeJob);
   const completed = jobs.filter((j) => j.status === "completed").length;
@@ -160,7 +160,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const name = user?.display_name || clerkUser?.firstName || "Investor";
   const years = user?.years_until_retirement;
 
-  const isActivePath = (href: string) => router.pathname === href || (href === "/accounts" && router.pathname.startsWith("/accounts"));
+  const isActivePath = (href: string) => router.pathname === href || (href === "/accounts" && router.pathname.startsWith("/accounts")) || (href === "/search" && router.pathname === "/company");
 
   return (
     <div className="flex h-full w-[256px] shrink-0 flex-col border-l border-line px-3 pb-3 pt-1">
@@ -182,7 +182,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         className="mt-2 flex h-9 w-full items-center gap-2 rounded-[10px] bg-sunken px-2.5 text-[13px] text-muted transition-colors hover:text-ink"
       >
         <Search className="h-4 w-4" strokeWidth={2} />
-        <span className="flex-1 text-left">Search</span>
+        <span className="flex-1 text-left">Go to…</span>
         <kbd className="sm-kbd">⌘K</kbd>
       </button>
 
@@ -209,10 +209,16 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         </div>
 
         <div>
-          <p className="px-2.5 pb-1.5 text-[12px] text-muted">Market</p>
+          <p className="px-2.5 pb-1.5 text-[12px] text-muted">Discover</p>
           <div className="space-y-0.5">
-            {marketNav.map((item) => (
-              <NavLink key={item.href} {...item} active={isActivePath(item.href)} onNavigate={onNavigate} />
+            {discoverNav.map((item) => (
+              <NavLink
+                key={item.href}
+                {...item}
+                active={isActivePath(item.href)}
+                onNavigate={onNavigate}
+                badge={item.href === "/watchlist" && watched.length ? <span className="tabular text-[12px] text-muted">{watched.length}</span> : undefined}
+              />
             ))}
           </div>
         </div>
@@ -281,13 +287,13 @@ function SyncChip() {
     const id = window.setInterval(() => force((n) => n + 1), 30_000);
     return () => window.clearInterval(id);
   }, []);
-  // How fresh the prices on screen are, from the delayed-price snapshot
-  const nifty = snapshot?.indices?.NIFTY50;
-  if (snapshot && nifty) {
+  // How fresh the prices on screen are: the newest delayed price among what the user holds and watches
+  const newest = Object.values(snapshot?.quotes ?? {}).reduce<LiveQuote | null>((a, q) => (!a || q.as_of > a.as_of ? q : a), null);
+  if (snapshot && newest) {
     const updating = snapshot.updates.active;
-    const label = isClosingPrice(nifty.as_of)
-      ? `Closing prices, ${formatMarketDate(nifty.as_of).replace(/ \d{4}$/, "")}`
-      : `Prices at ${istClock(nifty.as_of)}, ${nifty.delay_minutes} min delayed`;
+    const label = isClosingPrice(newest.as_of)
+      ? `Closing prices, ${formatMarketDate(newest.as_of).replace(/ \d{4}$/, "")}`
+      : `Prices at ${istClock(newest.as_of)}, ${newest.delay_minutes} min delayed`;
     const title = `From ${snapshot.source_label ?? "Yahoo Finance"}. ${
       updating ? "New prices every 5 minutes while NSE is open." : `${describeSession(snapshot.session)}.`
     }`;
@@ -338,7 +344,7 @@ export default function Layout({ children, title, tabs }: LayoutProps) {
                 <span className="hidden w-[72px] justify-center lg:flex">
                   <LogoMark size={38} />
                 </span>
-                <LogoMark size={30} className="lg:hidden" />
+                <LogoMark size={30} className="hidden sm:block lg:hidden" />
                 <Wordmark />
               </Link>
               <div className="hidden min-w-0 flex-1 md:block">{tabs}</div>

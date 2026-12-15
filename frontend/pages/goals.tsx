@@ -260,7 +260,7 @@ export default function Goals() {
                 <Field label="Date of birth" htmlFor="g-dob" hint={age !== null ? `You're ${age}.` : "Lets reports show ages, not just years."}>
                   <input id="g-dob" type="date" className="sm-field" value={form.dob} max={new Date().toISOString().slice(0, 10)} onChange={(e) => set("dob", e.target.value)} />
                 </Field>
-                <Field label="Years this money stays invested" htmlFor="g-horizon" hint="Leave empty to use years until retirement. Under 3 years, the app doesn't show market-timing context.">
+                <Field label="Years this money stays invested" htmlFor="g-horizon" hint="Leave empty to use years until retirement.">
                   <input
                     id="g-horizon"
                     inputMode="numeric"

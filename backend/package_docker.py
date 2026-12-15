@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Package all Lambda functions using Docker for AWS compatibility.
+Package every agent Lambda (see lambda_build.py; no Docker needed).
 Runs each agent's package_docker.py script.
 """
 
@@ -55,7 +55,7 @@ def main():
     print("PACKAGING ALL LAMBDA FUNCTIONS")
     print("=" * 60)
 
-    agents = ["tagger", "reporter", "charter", "retirement", "planner"]
+    agents = ["compliance", "tagger", "reporter", "charter", "retirement", "planner"]
     results = {}
 
     for agent in agents:
@@ -79,8 +79,8 @@ def main():
     if success_count == total_count:
         print("\n✅ ALL LAMBDA FUNCTIONS PACKAGED SUCCESSFULLY!")
         print("\nNext steps:")
-        print("1. Deploy infrastructure: cd terraform/6_agents && terraform apply")
-        print("2. Deploy Lambda functions: cd backend && uv run deploy_all_lambdas.py")
+        print("1. cd terraform/6_agents && terraform plan -out=agents.tfplan")
+        print("2. Review the changes, then: terraform apply agents.tfplan")
         return 0
     else:
         print(f"\n⚠️  {total_count - success_count} agents failed to package")

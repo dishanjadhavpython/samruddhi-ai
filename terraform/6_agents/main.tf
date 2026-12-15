@@ -23,6 +23,34 @@ locals {
   sagemaker_endpoint = var.sagemaker_endpoint != "" ? var.sagemaker_endpoint : "${var.name_prefix}-embedding-endpoint"
   # terraform/11_audit creates samruddhi-audit-<account id>; var.audit_bucket overrides it
   audit_bucket = var.audit_bucket != "" ? var.audit_bucket : "${var.name_prefix}-audit-${data.aws_caller_identity.current.account_id}"
+
+  # The daily market note is paused (its job, 10_market, isn't deployed either)
+  agents = toset(concat(
+    ["planner", "tagger", "reporter", "charter", "retirement", "compliance"],
+    var.enable_market_note ? ["signals"] : []
+  ))
+
+  # Only when there is a knowledge base (parts 2 and 3). Without one the Reporter leaves research out.
+  knowledge_base_statements = var.vector_bucket == "" ? [] : [
+    {
+      Effect = "Allow"
+      Action = ["s3:GetObject", "s3:ListBucket"]
+      Resource = [
+        "arn:aws:s3:::${var.vector_bucket}",
+        "arn:aws:s3:::${var.vector_bucket}/*"
+      ]
+    },
+    {
+      Effect   = "Allow"
+      Action   = ["s3vectors:QueryVectors", "s3vectors:GetVectors"]
+      Resource = ["arn:aws:s3vectors:${var.aws_region}:${data.aws_caller_identity.current.account_id}:bucket/${var.vector_bucket}/index/*"]
+    },
+    {
+      Effect   = "Allow"
+      Action   = ["sagemaker:InvokeEndpoint"]
+      Resource = ["arn:aws:sagemaker:${var.aws_region}:${data.aws_caller_identity.current.account_id}:endpoint/${local.sagemaker_endpoint}"]
+    }
+  ]
 }
 
 # ========================================
@@ -90,7 +118,7 @@ resource "aws_iam_role_policy" "lambda_agents_policy" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       # CloudWatch Logs
       {
         Effect = "Allow"
@@ -139,35 +167,6 @@ resource "aws_iam_role_policy" "lambda_agents_policy" {
         ]
         Resource = var.aurora_secret_arn
       },
-      # S3 Vectors access for all agents
-      {
-        Effect = "Allow"
-        Action = [
-          "s3:GetObject",
-          "s3:ListBucket"
-        ]
-        Resource = [
-          "arn:aws:s3:::${var.vector_bucket}",
-          "arn:aws:s3:::${var.vector_bucket}/*"
-        ]
-      },
-      # S3 Vectors API access for all agents
-      {
-        Effect = "Allow"
-        Action = [
-          "s3vectors:QueryVectors",
-          "s3vectors:GetVectors"
-        ]
-        Resource = "arn:aws:s3vectors:${var.aws_region}:${data.aws_caller_identity.current.account_id}:bucket/${var.vector_bucket}/index/*"
-      },
-      # SageMaker endpoint access for reporter agent
-      {
-        Effect = "Allow"
-        Action = [
-          "sagemaker:InvokeEndpoint"
-        ]
-        Resource = "arn:aws:sagemaker:${var.aws_region}:${data.aws_caller_identity.current.account_id}:endpoint/${local.sagemaker_endpoint}"
-      },
       # Bedrock access for all agents
       {
         Effect = "Allow"
@@ -187,7 +186,7 @@ resource "aws_iam_role_policy" "lambda_agents_policy" {
         Action   = ["s3:PutObject"]
         Resource = "arn:aws:s3:::${local.audit_bucket}/v1/*"
       }
-    ]
+    ], local.knowledge_base_statements)
   })
 }
 
@@ -213,12 +212,13 @@ resource "aws_s3_bucket" "lambda_packages" {
 
 # Upload Lambda packages to S3
 resource "aws_s3_object" "lambda_packages" {
-  for_each = toset(["planner", "tagger", "reporter", "charter", "retirement", "compliance", "signals"])
+  for_each = local.agents
 
   bucket = aws_s3_bucket.lambda_packages.id
   key    = "${each.key}/${each.key}_lambda.zip"
   source = "${path.module}/../../backend/${each.key}/${each.key}_lambda.zip"
-  etag   = fileexists("${path.module}/../../backend/${each.key}/${each.key}_lambda.zip") ? filemd5("${path.module}/../../backend/${each.key}/${each.key}_lambda.zip") : null
+  # Not etag: S3's etag for a multipart upload isn't the file's MD5, so it would upload again on every apply
+  source_hash = fileexists("${path.module}/../../backend/${each.key}/${each.key}_lambda.zip") ? filemd5("${path.module}/../../backend/${each.key}/${each.key}_lambda.zip") : null
 
   tags = {
     Project = var.name_prefix
@@ -495,7 +495,10 @@ resource "aws_lambda_function" "compliance" {
 
 # Signals Lambda: the one shared daily market note (plan section 8.4).
 # Started by samruddhi-market-eod (terraform/10_market) after each daily run.
+# Off unless enable_market_note is true.
 resource "aws_lambda_function" "signals" {
+  count = var.enable_market_note ? 1 : 0
+
   function_name = "${var.name_prefix}-signals"
   role          = aws_iam_role.lambda_agents_role.arn
 
@@ -537,7 +540,7 @@ resource "aws_lambda_function" "signals" {
 
 # CloudWatch Log Groups
 resource "aws_cloudwatch_log_group" "agent_logs" {
-  for_each = toset(["planner", "tagger", "reporter", "charter", "retirement", "compliance", "signals"])
+  for_each = local.agents
 
   name              = "/aws/lambda/${var.name_prefix}-${each.key}"
   retention_in_days = 7

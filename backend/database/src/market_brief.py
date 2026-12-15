@@ -6,11 +6,10 @@ backend/market) into a small, JSON-safe payload: index-level figures only,
 rounded the way they will be written, with the as-of date, and gated by the
 user's investment horizon (principle 7: under 3 years, no timing context).
 
-- The Planner's invoke_market_context tool saves it as jobs.market_payload.
-- The Reporter renders it with brief_lines() and grounds its text with
-  add_facts(), so every figure it writes about the market is one listed here.
-- The daily shared narrative (backend/signals) and the evals use the same
-  functions, so the Market page and reports can't disagree.
+Not shown to users at present: the market pages and the report's backdrop
+were removed, and backend/market and backend/signals aren't deployed. The
+daily note (backend/signals) renders this with brief_lines() and grounds its
+text with add_facts(), so every figure it writes is one listed here.
 
 Pure standard library.
 """
@@ -292,7 +291,7 @@ def add_facts(facts: NarrativeFacts, payload: Optional[Dict]) -> NarrativeFacts:
     """Let a narrative use the backdrop's figures and zone, and nothing else about the market."""
     facts.percents += figures(payload)
     allowed = bool(payload) and payload.get("context_allowed", True)
-    facts.market_context_allowed = allowed if payload else True
+    facts.market_context_allowed = allowed
     valuation = (payload or {}).get("valuation") or {}
     facts.zone_label = valuation.get("zone_label") if allowed and valuation.get("available") else None
     return facts

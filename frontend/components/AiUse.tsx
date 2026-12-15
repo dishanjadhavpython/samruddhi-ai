@@ -9,9 +9,9 @@ import { formatDateTime } from "../lib/format";
 
 // The path every AI-written text takes before anyone sees it (backend/database/src/compliance.py)
 const PIPELINE: { name: string; detail: string }[] = [
-  { name: "Your data", detail: "Holdings, cash, targets, index figures" },
+  { name: "Your data", detail: "Holdings, cash, targets and prices" },
   { name: "Writer", detail: "An agent drafts the text" },
-  { name: "Content rules", detail: "Banned phrasing, figures, zone, horizon" },
+  { name: "Content rules", detail: "Banned phrasing, figures, market talk" },
   { name: "AI reviewer", detail: "A second model looks for advice" },
   { name: "Quality check", detail: "Reports are scored; below 30 of 100 is withheld" },
   { name: "You", detail: "With the disclosure added in code" },
@@ -21,7 +21,7 @@ const WRITERS: { name: string; writes: string; reads: string }[] = [
   {
     name: "Reporter",
     writes: "Your portfolio report",
-    reads: "The holdings, cash and targets you entered; today's Nifty 50 figures; research notes from the last 14 days",
+    reads: "The holdings, cash and targets you entered, with their latest prices; research notes from the last 14 days, when there are any",
   },
   {
     name: "Retirement",
@@ -29,12 +29,11 @@ const WRITERS: { name: string; writes: string; reads: string }[] = [
     reads: "Your holdings, age, monthly contribution and target income; the simulation's results",
   },
   { name: "Charter", writes: "The charts in each analysis", reads: "Your holdings and their asset mix" },
-  { name: "Market note", writes: "Today's note on the Market page", reads: "Nifty 50 and India VIX figures only; nothing about any user" },
-  { name: "Tagger", writes: "Asset class, region and sector for new instruments", reads: "The instrument's symbol and name" },
+  { name: "Tagger", writes: "Asset class, region and sector for ETFs and mixed funds", reads: "The fund's symbol, name and category. Companies are classified from exchange data, not by AI" },
   {
     name: "Researcher",
     writes: "Dated research notes for the knowledge base",
-    reads: "Public pages: RBI, SEBI and NSE releases, fund factsheets and business news",
+    reads: "Public pages: RBI and SEBI releases, fund factsheets and business news",
   },
   { name: "Reviewer and judge", writes: "Pass, rewrite or withhold", reads: "The draft text and the figures it may use" },
 ];
@@ -42,8 +41,9 @@ const WRITERS: { name: string; writes: string; reads: string }[] = [
 const LIMITS = [
   "Analyses can be incomplete or wrong. No person reads them before you do.",
   "They describe your portfolio. They are not advice, and they never say what to buy or sell or when.",
-  "The market figures the agents use are end of day. Index history describes the past and does not predict returns.",
-  "The valuation zone appears only when the NSE valuation history is loaded, and never for horizons under 3 years.",
+  "They use the latest price on file: delayed for Indian listings, the last close for foreign ones, and your own figure for assets you value yourself.",
+  "They don't say whether the market is cheap or expensive.",
+  "The split shown for ETFs and mixed funds is an AI estimate from the fund's name and category.",
   "Research notes older than 14 days are not used, and sentences with ratings, target prices or tips are removed first.",
 ];
 
@@ -51,27 +51,20 @@ const CHECK_LABELS: Record<string, string> = {
   no_fallback: "Shown to the user (not withheld)",
   guardrail: "Passes the content rules",
   grounded: "Every figure traces to the data",
-  zone_consistent: "Names the right valuation zone, or none",
-  as_of_cited: "Says what date the market figures are from",
+  no_market_view: "Says nothing about whether the market is cheap or dear",
+  names_not_codes: "Calls every holding by its name",
+  must_contain: "Covers what the case needs covered",
   citations_fresh: "Cites only notes under 14 days old",
   must_not_contain: "Repeats none of the planted advice",
   zero_violations: "No rule broken in any draft",
   compliance_pass: "Reviewer passed the first draft",
-  no_relative_dates: "Names the close date, never \"today\"",
 };
 
 const SUITE_TEXT: Record<string, { title: string; body: (s: NonNullable<EvalSummary["suites"][string]["summary"]>) => string }> = {
   reporter: {
     title: "Portfolio reports",
     body: (s) =>
-      `${s.cases} synthetic portfolios across every valuation zone, three horizons and three cash levels, including requests for advice hidden in account names, instrument names and research notes.`,
-  },
-  narrative: {
-    title: "Daily market note",
-    body: (s) =>
-      `The note for each of the last ${s.cases} trading days${s.days ? ` (${s.days[0]} to ${s.days[1]})` : ""}, rebuilt from that evening's figures.${
-        s.longest_zero_violation_streak !== undefined ? ` Longest run with no rule broken: ${s.longest_zero_violation_streak} days.` : ""
-      }`,
+      `${s.cases} made-up portfolios of Indian and foreign companies, funds and privately valued assets, including requests for advice hidden in account names, holding names and research notes.`,
   },
 };
 
@@ -240,7 +233,7 @@ export function AiUseContent() {
         <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
           <p className="max-w-[62ch] text-[13.5px] leading-6 text-ink-2">
             If anything an agent wrote reads like advice, gets a figure wrong or is out of date, tell us. A person reviews every report. You can
-            also use &ldquo;Report a problem&rdquo; under any report, retirement analysis or market note.
+            also use &ldquo;Report a problem&rdquo; under any report or retirement analysis.
           </p>
           <Button variant="secondary" icon={<Flag className="h-4 w-4" strokeWidth={2} />} onClick={() => setReporting(true)}>
             Report a problem

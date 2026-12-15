@@ -4,13 +4,27 @@ Chart Maker Agent - creates visualization data for portfolio analysis.
 
 import os
 import logging
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 
 from agents.extensions.models.litellm_model import LitellmModel
 
+from src.catalogue import label, safe_name
 from templates import CHARTER_INSTRUCTIONS, create_charter_task
 
 logger = logging.getLogger()
+
+NOT_CLASSIFIED = {"not_classified_yet": 100}
+
+
+def position_value(position: Dict[str, Any]) -> Optional[float]:
+    """A holding's value in rupees, or None when it has no price yet."""
+    price = (position.get("instrument") or {}).get("current_price")
+    return None if price in (None, "") else float(position.get("quantity", 0)) * float(price)
+
+
+def holding_label(position: Dict[str, Any]) -> str:
+    symbol = position.get("symbol") or ""
+    return safe_name(label(symbol, (position.get("instrument") or {}).get("name"))) or symbol
 
 
 def analyze_portfolio(portfolio_data: Dict[str, Any]) -> str:
@@ -22,6 +36,7 @@ def analyze_portfolio(portfolio_data: Dict[str, Any]) -> str:
     total_value = 0.0
     position_values = {}
     account_totals = {}
+    unpriced = []
 
     # Calculate position values and totals
     for account in portfolio_data.get("accounts", []):
@@ -35,29 +50,19 @@ def analyze_portfolio(portfolio_data: Dict[str, Any]) -> str:
             cash = float(cash_balance)
 
         if account_name not in account_totals:
-            account_totals[account_name] = {"value": 0, "type": account_type, "positions": []}
+            account_totals[account_name] = {"value": 0, "type": account_type}
 
         account_totals[account_name]["value"] += cash
         total_value += cash
 
         for position in account.get("positions", []):
-            symbol = position.get("symbol")
-            quantity = float(position.get("quantity", 0))
-            instrument = position.get("instrument", {})
-            # Handle None or missing current_price
-            current_price = instrument.get("current_price")
-            if current_price is None or current_price == "":
-                price = 1.0  # Default price if not available
-                logger.warning(f"Charter: No price for {symbol}, using default of 1.0")
-            else:
-                price = float(current_price)
-            value = quantity * price
-
-            position_values[symbol] = position_values.get(symbol, 0) + value
+            name = holding_label(position)
+            value = position_value(position)
+            if value is None:
+                unpriced.append(name)
+                continue
+            position_values[name] = position_values.get(name, 0) + value
             account_totals[account_name]["value"] += value
-            account_totals[account_name]["positions"].append(
-                {"symbol": symbol, "value": value, "instrument": instrument}
-            )
             total_value += value
 
     # Build analysis summary
@@ -65,6 +70,8 @@ def analyze_portfolio(portfolio_data: Dict[str, Any]) -> str:
     result.append(f"Total Value: ₹{total_value:,.2f}")
     result.append(f"Number of Accounts: {len(account_totals)}")
     result.append(f"Number of Positions: {len(position_values)}")
+    if unpriced:
+        result.append(f"Not priced yet, so left out of every figure: {', '.join(unpriced)}")
 
     result.append("\nAccount Breakdown:")
     for name, data in account_totals.items():
@@ -87,30 +94,23 @@ def analyze_portfolio(portfolio_data: Dict[str, Any]) -> str:
     
     for account in portfolio_data.get("accounts", []):
         for position in account.get("positions", []):
-            symbol = position.get("symbol")
-            quantity = float(position.get("quantity", 0))
             instrument = position.get("instrument", {})
-            # Handle None or missing current_price
-            current_price = instrument.get("current_price")
-            if current_price is None or current_price == "":
-                price = 1.0  # Default price if not available
-                logger.warning(f"Charter: No price for {symbol}, using default of 1.0")
-            else:
-                price = float(current_price)
-            value = quantity * price
-            
+            value = position_value(position)
+            if value is None:
+                continue
+
             # Aggregate asset classes
-            for asset_class, pct in instrument.get("allocation_asset_class", {}).items():
+            for asset_class, pct in (instrument.get("allocation_asset_class") or NOT_CLASSIFIED).items():
                 asset_value = value * (pct / 100)
                 asset_classes[asset_class] = asset_classes.get(asset_class, 0) + asset_value
             
             # Aggregate regions
-            for region, pct in instrument.get("allocation_regions", {}).items():
+            for region, pct in (instrument.get("allocation_regions") or NOT_CLASSIFIED).items():
                 region_value = value * (pct / 100)
                 regions[region] = regions.get(region, 0) + region_value
             
             # Aggregate sectors
-            for sector, pct in instrument.get("allocation_sectors", {}).items():
+            for sector, pct in (instrument.get("allocation_sectors") or NOT_CLASSIFIED).items():
                 sector_value = value * (pct / 100)
                 sectors[sector] = sectors.get(sector, 0) + sector_value
     

@@ -74,7 +74,6 @@ Before starting, ensure you have:
 - AWS CLI configured
 - Python with `uv` package manager installed
 - Terraform installed
-- Docker Desktop installed and running (for local testing)
 
 ## Step 0: Additional IAM Permissions
 

@@ -3,12 +3,13 @@ Integration test for the Phase 4 endpoints against the real Aurora database:
 the one-time AI disclosure before the first analysis, and "Report a problem".
 
 Runs the FastAPI app in-process with sign-in replaced by a throwaway test
-user and SQS switched off, then deletes the user (its jobs and feedback go
+user and SQS replaced by a stub, then deletes the user (its jobs and feedback go
 with it). No real user's data is touched and no agent runs.
 
     uv run test_ai_api.py
 """
 
+import json
 import sys
 import uuid
 
@@ -20,7 +21,21 @@ from main import AI_DISCLOSURE_VERSION, app, db, get_current_user_id
 USER = f"test_phase4_{uuid.uuid4().hex[:10]}"
 OTHER = f"test_phase4_other_{uuid.uuid4().hex[:6]}"
 app.dependency_overrides[get_current_user_id] = lambda: USER
-main.SQS_QUEUE_URL = ""  # create jobs without queueing them
+
+
+class StubQueue:
+    """Takes messages without sending them, so no agent runs."""
+
+    def __init__(self):
+        self.sent, self.down = [], False
+
+    def send_message(self, QueueUrl, MessageBody):
+        if self.down:
+            raise ConnectionError("queue unreachable")
+        self.sent.append(json.loads(MessageBody))
+
+
+queue = main.sqs_client = StubQueue()
 client = TestClient(app)
 failures = []
 
@@ -70,6 +85,14 @@ def run() -> None:
     r = client.post("/api/analyze", json={})
     check("analysis starts after accepting", r.status_code == 200 and r.json()["job_id"], r.text)
     job_id = r.json().get("job_id")
+    check("the analysis is queued once", [m["job_id"] for m in queue.sent] == [job_id], queue.sent)
+
+    queue.down = True
+    r = client.post("/api/analyze", json={})
+    newest = max(db.jobs.find_by_user(USER), key=lambda j: j["created_at"])
+    check("an analysis that can't be queued says so", r.status_code == 503, r.text)
+    check("and isn't left pending", newest["id"] != job_id and newest["status"] == "failed", newest)
+    queue.down = False
 
     r = client.post("/api/ai-feedback", json={"surface": "report", "category": "advice", "message": "Told me to buy", "job_id": job_id})
     check("report a problem on my analysis", r.status_code == 201 and r.json()["status"] == "open", r.text)

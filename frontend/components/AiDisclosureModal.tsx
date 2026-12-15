@@ -12,7 +12,7 @@ interface AiDisclosureModalProps {
 const POINTS: { title: string; body: string }[] = [
   {
     title: "What the AI reads",
-    body: "The holdings, cash and targets you entered, today's index figures, and research notes from the last 14 days. Never your name or email.",
+    body: "The holdings, cash and targets you entered, their latest prices, and any research notes from the last 14 days. Never your name or email.",
   },
   {
     title: "What it won't do",

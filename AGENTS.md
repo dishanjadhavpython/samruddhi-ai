@@ -2,12 +2,14 @@
 
 ## Project Overview
 
-**Samruddhi AI** is a multi-agent SaaS for Indian investors. It describes a user's own equity and mutual-fund portfolio, projects retirement scenarios, and puts the market in context: where the Nifty 50 stands against its own history. It is an information and analytics service, not an investment adviser: it never tells anyone what to buy, sell or hold, or when (see "Compliance rules" below).
+**Samruddhi AI** is a multi-agent SaaS for Indian investors. It describes a user's own portfolio, whatever is in it (Indian and foreign listings, any AMFI mutual fund, and assets nobody lists, such as a private company or a fixed deposit), and projects retirement scenarios. It is an information and analytics service, not an investment adviser: it never tells anyone what to buy, sell or hold, or when (see "Compliance rules" below).
 
-What is deployed:
-- **Multi-agent analysis**: a Planner orchestrates Tagger, Reporter, Charter and Retirement agents; a Compliance Checker reviews every AI-written text; a Signals agent writes one shared daily market note
-- **Market data**: delayed NSE prices (15 minutes during the session), daily bars, AMFI NAVs, Nifty 50 valuation and turbulence indicators, a lump sum vs stagger explorer
-- **Performance**: a transaction ledger with XIRR and a Nifty 50 comparison on the same cash flows
+What it does:
+- **Multi-agent analysis**: a Planner orchestrates Tagger, Reporter, Charter and Retirement agents; a Compliance Checker reviews every AI-written text
+- **Open catalogue**: one search over companies (Yahoo), every AMFI scheme and what's already in the app; a listing or fund is added the first time anyone picks it. Own assets are visible only to their owner
+- **Market data**: delayed NSE and BSE prices (15 minutes during the session), daily bars, AMFI NAVs, and foreign closes converted to rupees at that day's rate
+- **Performance**: a transaction ledger with XIRR, and import from broker CSVs matched by ISIN, symbol or fund name
+- **Paused**: the Nifty 50 market page, the daily market note and the lump sum explorer were removed from the app in December 2026. `backend/market`, `backend/signals` and `terraform/10_market` are kept but not deployed
 - **Serverless architecture**: Lambda, Aurora Serverless v2 (Data API), DynamoDB, API Gateway, SQS, EventBridge Scheduler, S3 Vectors, SageMaker Serverless embeddings
 - **Production practices**: guardrails, a compliance checker and a judge that fail closed, LangFuse traces and scores, an append-only audit log on S3 Object Lock, eval suites
 - **Frontend**: NextJS (Pages Router, static export) on S3 and CloudFront, with Clerk authentication
@@ -29,15 +31,16 @@ Samruddhi-investment-AI/
 │   ├── charter/         # Chart agent
 │   ├── retirement/      # Retirement projection agent
 │   ├── compliance/      # Compliance Checker agent (structured output)
-│   ├── signals/         # Daily shared market note agent
+│   ├── signals/         # Daily shared market note agent (paused)
 │   ├── researcher/      # Research agent (Lambda container, Playwright MCP)
 │   ├── scheduler/       # Starts research runs on a schedule
 │   ├── ingest/          # Knowledge-base ingest Lambda (S3 Vectors)
 │   ├── pricer/          # Prices, daily bars, NAVs, snapshots, delayed intraday prices
-│   ├── market/          # Daily market job: series, indicators, zones, backtest
-│   ├── database/        # Shared library: models, guardrails, audit, returns, market_live
+│   ├── market/          # Daily market job: series, indicators, zones, backtest (paused)
+│   ├── database/        # Shared library: models, catalogue, ledger, guardrails, audit, returns, market_live
 │   ├── evals/           # Eval suites, replay from the audit log, end-to-end check
-│   └── api/             # FastAPI backend for the frontend
+│   ├── api/             # FastAPI backend for the frontend (lookup.py: company and fund search)
+│   └── lambda_build.py  # Builds every agent's Lambda package, without Docker
 ├── frontend/            # NextJS React application
 ├── terraform/           # Infrastructure as Code, independent directories
 │   ├── 2_sagemaker/     # Embedding endpoint
@@ -47,8 +50,8 @@ Samruddhi-investment-AI/
 │   ├── 6_agents/        # Agent Lambdas and SQS
 │   ├── 7_frontend/      # CloudFront, S3, API Lambda and API Gateway
 │   ├── 8_enterprise/    # CloudWatch dashboards and alarms
-│   ├── 9_pricer/        # Pricer Lambda and its IST schedules
-│   ├── 10_market/       # Daily market job and the DynamoDB price tables
+│   ├── 9_pricer/        # Pricer Lambda, its IST schedules and the DynamoDB price tables
+│   ├── 10_market/       # Daily market job (paused)
 │   └── 11_audit/        # Audit log bucket (S3 Object Lock)
 └── scripts/             # Frontend deployment and local development
 ```
@@ -110,7 +113,7 @@ Establish context first: which parts are deployed, what the goal is, and the act
 
 ### Model strategy
 
-Use Amazon Nova Pro (`us.amazon.nova-pro-v1:0` or `eu.amazon.nova-pro-v1:0`) through Bedrock inference profiles, not Claude Sonnet, whose rate limits are too strict for this project. Model access is granted per region in the Bedrock console, and inference profiles may need access in several regions. Nova Pro rate-limits at around 7 concurrent agent runs, so keep eval concurrency at 3.
+Use Amazon Nova Pro (`us.`, `eu.` or `apac.amazon.nova-pro-v1:0`, whichever covers the region) through Bedrock inference profiles, not Claude Sonnet, whose rate limits are too strict for this project. Model access is granted per region in the Bedrock console, and inference profiles may need access in several regions. Nova Pro rate-limits at around 7 concurrent agent runs, so keep eval concurrency at 3.
 
 ### Testing
 
@@ -130,7 +133,7 @@ Samruddhi AI runs in information-only mode (plan section 10.1, path A). Every ch
 2. **Market context is index-level only.** Never attach a zone, colour or verdict to a named security.
 3. **Maths in code, words from the LLM.** Figures are computed deterministically; agents only explain them, and `src/guardrails.py` checks every figure against the computed facts.
 4. **Every AI-written text** goes through the guardrail and the Compliance Checker before anyone sees it; failures are withheld, never shown unchecked.
-5. **Every price shows its as-of time, source and delay.** Yahoo Finance and niftyindices.com data are for a private demo only; a public launch needs licensed data (plan section 10.4).
+5. **Every price shows its as-of time, source and delay.** Yahoo Finance data is for a private demo only; a public launch needs licensed data (plan section 10.4).
 6. **Never scrape or republish NSE Indices data.** Valuation history is downloaded by hand.
 
 ---
@@ -214,8 +217,9 @@ Most issues come from regions: check environment variables and terraform setting
 
 ### 1. `package_docker.py` fails
 
-- **Usual cause**: Docker Desktop isn't running (`docker ps` fails). Start it and wait for it to finish starting.
-- A "Mounts denied" error means Docker can't see the temp directory: add it under Docker Desktop → Settings → Resources → File Sharing.
+- Packages are built by `backend/lambda_build.py`, which has uv download Linux wheels, so Docker isn't needed. Only the Researcher (a container image) still needs Docker Desktop.
+- "No matching distribution" means a dependency has no Linux x86_64 wheel for Python 3.12: pin a version that does.
+- Zips over 50 MB can't be uploaded with `--deploy`: run `terraform plan` and `apply` in the matching directory instead.
 - The uv warning about nested projects is a red herring.
 - Agent Lambdas sit close to the 250 MB unzipped limit; new agents start from `backend/compliance/uv.lock`.
 
@@ -236,13 +240,13 @@ Most issues come from regions: check environment variables and terraform setting
 - Logs: `aws logs tail /aws/lambda/<name_prefix>-<agent> --follow`
 - Environment variables in the Lambda console or tfvars
 - IAM role permissions
-- Was the package built with Docker for linux/amd64?
+- Was the package built with `package_docker.py`, so its wheels are for Linux x86_64?
 
 ### 5. Aurora connection fails
 
 - `aws rds describe-db-clusters`: is it "available", with `EnableHttpEndpoint: true`?
 - Do the ARNs in the environment match `terraform output` in `5_database`?
-- A new cluster takes 10-15 minutes to initialise.
+- A new cluster takes 10-15 minutes to initialise. An idle one pauses (`min_capacity = 0`); the first request then takes 15-30 seconds while `src/client.py` retries.
 - Migrations: `cd backend/database && uv run run_migrations.py` (tracked in `schema_migrations`).
 
 ---
@@ -252,18 +256,19 @@ Most issues come from regions: check environment variables and terraform setting
 ```
 Browser → CloudFront → S3 (static NextJS)
         → API Gateway → API Lambda (FastAPI, Clerk JWT)
-              ├─ Aurora (Data API): users, accounts, positions, transactions, jobs, market signals
+              ├─ Aurora (Data API): users, accounts, positions, transactions, the catalogue, watchlists, jobs
               ├─ DynamoDB: delayed prices for /api/market/snapshot (never Aurora)
-              └─ SQS → Planner ──┬─ market context (Aurora)
-                                 ├─ Tagger
+              ├─ Yahoo search and AMFI schemes: company and fund search
+              ├─ Pricer: prices a listing or fund as soon as it is added
+              └─ SQS → Planner ──┬─ Tagger
                                  ├─ Reporter ─┐
                                  ├─ Charter ──┼─ Compliance Checker → Aurora → Browser
                                  └─ Retirement┘
 EventBridge Scheduler (IST)
+  ├─ 06:45 → Pricer (foreign closes and exchange rates)
   ├─ every 5 min in session → Pricer → Aurora + DynamoDB
-  ├─ 16:15 and 23:30 → Pricer (final bars, NAVs, portfolio snapshots)
-  ├─ 19:00 → market job → market signals, charts, digest → Signals agent (daily note)
-  └─ 08:00 and 18:00 → Researcher → ingest → S3 Vectors
+  ├─ 16:15 and 23:30 → Pricer (final bars, NAVs, the AMFI scheme list, portfolio snapshots)
+  └─ 08:00 and 18:00 → Researcher → ingest → S3 Vectors (optional; reports leave research out without it)
 Every agent run → audit log (S3 Object Lock) and LangFuse
 ```
 
@@ -272,7 +277,7 @@ Every agent run → audit log (S3 Object Lock) and LangFuse
 ## Cost Management
 
 - Aurora is the largest cost: destroy it when not working on the project.
-- Destroy in reverse order with `terraform destroy` in each directory (11 → 2). Turn off `10_market` and `9_pricer` schedules before destroying Aurora.
+- Destroy in reverse order with `terraform destroy` in each directory (11 → 2). Turn off the `9_pricer` schedules before destroying Aurora.
 - `11_audit` uses Object Lock: records can't be deleted until their retention ends.
 - Watch costs in AWS Cost Explorer and keep budget alerts on.
 
@@ -284,5 +289,6 @@ Every agent run → audit log (S3 Object Lock) and LangFuse
 - `frontend/.env.local`: Clerk configuration
 - `terraform/*/terraform.tfvars`: per-directory configuration (copy from `.example`)
 - `backend/*/templates.py`: prompts
+- `backend/database/src/catalogue.py`: symbols, refs, exchanges and classification
 - `backend/database/src/guardrails.py`: never-use phrasing and figure checks
 - `plans/realtime-market-intelligence.md`: roadmap, decisions and data licensing

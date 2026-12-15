@@ -9,6 +9,7 @@ import { CalmToggle, DayChange, PriceStamp } from "../components/PriceStamp";
 import { Button, Card, EmptyState, LinkButton, Money, PageHeader, Segmented, Skeleton, Stat } from "../components/ui";
 import { formatNumberIN } from "../lib/currency";
 import { formatPct, labelize } from "../lib/format";
+import { companyHref, initialsOf, shortLabelOf } from "../lib/instruments";
 import { Holding, rankEntries } from "../lib/portfolio";
 import { usePortfolio } from "../lib/portfolio-context";
 
@@ -16,13 +17,13 @@ type View = "list" | "map";
 type SortKey = "value" | "weight" | "symbol" | "price";
 
 function exportCsv(holdings: Holding[]) {
-  const header = ["symbol", "name", "type", "asset_class", "quantity", "price_inr", "value_inr", "weight_pct", "accounts"];
+  const header = ["holding", "name", "type", "asset_class", "quantity", "price_inr", "value_inr", "weight_pct", "accounts"];
   const escape = (v: string | number) => {
     const s = String(v);
     return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const rows = holdings.map((h) =>
-    [h.symbol, h.name, h.type, h.assetClass, h.quantity, h.price ?? "", h.value.toFixed(2), h.weight.toFixed(2), h.accounts.map((a) => a.name).join("; ")]
+    [h.label, h.name, h.type, h.assetClass, h.quantity, h.price ?? "", h.value.toFixed(2), h.weight.toFixed(2), h.accounts.map((a) => a.name).join("; ")]
       .map(escape)
       .join(","),
   );
@@ -40,7 +41,7 @@ function HoldingDetail({ holding }: { holding: Holding }) {
   const regions = rankEntries(holding.instrument?.allocation_regions ?? {}, 4);
   return (
     <div className="bg-sunken px-5 py-5">
-      <PriceChart symbol={holding.symbol} />
+      <PriceChart symbol={holding.symbol} label={holding.label} />
     <div className="mt-6 grid gap-6 border-t border-line pt-5 md:grid-cols-3">
       <div>
         <p className="mb-3 text-[12.5px] font-medium text-muted">Held in</p>
@@ -74,6 +75,17 @@ function HoldingDetail({ holding }: { holding: Holding }) {
         )}
       </div>
     </div>
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+        <p className="text-[12.5px] text-muted">
+          {holding.instrument?.classified_by === "ai" && "Sectors and regions are an AI estimate and can be wrong."}
+          {holding.instrument?.classified_by === "pending" && "The Tagger agent works out sectors and regions in your next analysis."}
+        </p>
+        {holding.instrument && (
+          <LinkButton href={companyHref(holding.instrument.ref)} size="sm">
+            Open its page
+          </LinkButton>
+        )}
+      </div>
     </div>
   );
 }
@@ -97,9 +109,9 @@ export default function Holdings() {
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = metrics.holdings.filter(
-      (h) => (type === "all" || h.type === type) && (!q || h.symbol.toLowerCase().includes(q) || h.name.toLowerCase().includes(q)),
+      (h) => (type === "all" || h.type === type) && (!q || h.label.toLowerCase().includes(q) || h.name.toLowerCase().includes(q)),
     );
-    const value = (h: Holding) => (sort.key === "symbol" ? h.symbol : sort.key === "price" ? h.price ?? 0 : sort.key === "weight" ? h.weight : h.value);
+    const value = (h: Holding) => (sort.key === "symbol" ? h.label : sort.key === "price" ? h.price ?? 0 : sort.key === "weight" ? h.weight : h.value);
     return [...list].sort((a, b) => {
       const av = value(a);
       const bv = value(b);
@@ -115,7 +127,7 @@ export default function Holdings() {
 
   const treemap = visible
     .filter((h) => h.value > 0)
-    .map((h) => ({ name: h.symbol, size: h.value, color: assetClassColor(h.assetClass), weight: h.weight, label: labelize(h.assetClass) }));
+    .map((h) => ({ name: shortLabelOf(h), size: h.value, color: assetClassColor(h.assetClass), weight: h.weight, label: labelize(h.assetClass) }));
 
   const toggleSort = (key: SortKey) =>
     setSort((s) => (s.key === key ? { key, dir: (s.dir * -1) as 1 | -1 } : { key, dir: key === "symbol" ? 1 : -1 }));
@@ -176,7 +188,7 @@ export default function Holdings() {
           <EmptyState
             icon={<Shapes className="h-5 w-5" strokeWidth={2} />}
             title="No holdings yet"
-            body="Open an account and add the ETFs, funds or stocks you own. They all roll up here."
+            body="Open an account and add the companies, funds or anything else you own. It all rolls up here."
             action={<LinkButton href={accounts.length ? `/accounts/${accounts[0].id}` : "/accounts?new=1"} variant="primary">{accounts.length ? "Add a holding" : "Add an account"}</LinkButton>}
           />
         </div>
@@ -186,7 +198,7 @@ export default function Holdings() {
             <Stat label="Invested" value={<Money value={metrics.investedValue} compact />} hint={<>Plus <Money value={metrics.cashValue} compact /> in cash</>} />
             <Stat label="Holdings" value={metrics.holdings.length} hint={`${types.length} instrument type${types.length === 1 ? "" : "s"}`} />
             <Stat label="Top five" value={formatPct(metrics.top5Share, 0)} hint="Share of invested value" />
-            <Stat label="Largest" value={largest?.symbol ?? "—"} hint={largest ? `${formatPct(largest.weight, 1)} of invested value` : undefined} />
+            <Stat label="Largest" value={largest ? <span className="block truncate" title={largest.name}>{shortLabelOf(largest)}</span> : "—"} hint={largest ? `${formatPct(largest.weight, 1)} of invested value` : undefined} />
           </div>
 
           <div className="mt-6 flex flex-col gap-3 lg:flex-row lg:items-center">
@@ -195,7 +207,7 @@ export default function Holdings() {
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search symbol or name"
+                placeholder="Find one of your holdings"
                 aria-label="Search holdings"
                 className="sm-field !h-10 pl-9"
               />
@@ -265,12 +277,12 @@ export default function Holdings() {
                                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] text-[12px] font-bold"
                                   style={{ background: `color-mix(in srgb, ${assetClassColor(h.assetClass)} 18%, transparent)`, color: "var(--ink)" }}
                                 >
-                                  {h.symbol.slice(0, 2)}
+                                  {initialsOf(h)}
                                 </span>
                                 <span className="min-w-0">
-                                  <span className="block font-semibold text-ink">{h.symbol}</span>
-                                  <span className="block max-w-[280px] truncate text-[12.5px] text-muted">
-                                    {h.name}
+                                  <span className="block max-w-[220px] truncate font-semibold text-ink" title={h.name}>{h.label}</span>
+                                  <span className="block max-w-[220px] truncate text-[12.5px] text-muted">
+                                    {h.sublabel}
                                     {h.accounts.length > 1 && `, in ${h.accounts.length} accounts`}
                                   </span>
                                 </span>
@@ -285,14 +297,14 @@ export default function Holdings() {
                             <td className="px-4 py-3 text-right text-ink-2">{formatNumberIN(h.quantity, h.quantity % 1 ? 2 : 0)}</td>
                             <td className="px-4 py-3 text-right text-ink-2">
                               {h.price != null ? <Money value={h.price} decimals={2} /> : <span className="text-warn">No price</span>}
-                              <PriceStamp instrument={h.instrument} className="mt-0.5 flex justify-end" />
+                              <PriceStamp instrument={h.instrument} className="mt-0.5 justify-end" />
                             </td>
                             <td className="px-4 py-3 text-right font-semibold text-ink">
                               <Money value={h.value} />
                               <DayChange instrument={h.instrument} quantity={h.quantity} className="mt-0.5 block font-normal" />
                             </td>
                             <td className="px-4 py-3">
-                              <div className="ml-auto flex w-[140px] items-center gap-2.5">
+                              <div className="ml-auto flex w-[104px] items-center gap-2">
                                 <div className="h-1.5 flex-1 rounded-full bg-sunken">
                                   <div className="h-full rounded-full bg-accent" style={{ width: `${Math.min(100, (h.weight / (metrics.holdings[0]?.weight || 1)) * 100)}%` }} />
                                 </div>
@@ -321,8 +333,8 @@ export default function Holdings() {
                     <button className="flex w-full items-center gap-3 px-4 py-3 text-left" onClick={() => setExpanded(expanded === h.symbol ? null : h.symbol)} aria-expanded={expanded === h.symbol}>
                       <span className="h-8 w-1.5 shrink-0 rounded-full" style={{ background: assetClassColor(h.assetClass) }} />
                       <span className="min-w-0 flex-1">
-                        <span className="block font-semibold text-ink">{h.symbol}</span>
-                        <span className="block truncate text-[12.5px] text-muted">{h.name}</span>
+                        <span className="block truncate font-semibold text-ink">{h.label}</span>
+                        <span className="block truncate text-[12.5px] text-muted">{h.sublabel}</span>
                         <PriceStamp instrument={h.instrument} className="mt-0.5" />
                       </span>
                       <span className="text-right">

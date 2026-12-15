@@ -2,14 +2,12 @@
 Database models and query builders
 """
 
+import json
+import re
 from typing import Dict, List, Optional, Any
 from datetime import datetime, date
 from decimal import Decimal
 from .client import DataAPIClient
-from .schemas import (
-    InstrumentCreate, UserCreate, AccountCreate, 
-    PositionCreate, JobCreate, JobUpdate
-)
 
 
 class BaseModel:
@@ -74,83 +72,282 @@ class Users(BaseModel):
         return self.db.insert(self.table_name, data, returning='clerk_user_id')
 
 
+def _p(name: str, value: Any) -> Dict:
+    """One Data API parameter; numbers go as text and are cast in the SQL."""
+    if value is None:
+        return {'name': name, 'value': {'isNull': True}}
+    if isinstance(value, (date, datetime)):
+        return {'name': name, 'value': {'stringValue': value.isoformat()}}
+    if isinstance(value, (dict, list)):
+        return {'name': name, 'value': {'stringValue': json.dumps(value)}}
+    return {'name': name, 'value': {'stringValue': str(value)}}
+
+
 class Instruments(BaseModel):
-    """Instruments table operations"""
+    """The catalogue: shared listings and funds, plus people's own assets.
+
+    An own asset (owner_clerk_user_id set) must never reach anybody else, so
+    anything that starts from a user's request reads through visible() or
+    find_visible(). find_by_symbol() has no such check: it is for agents and
+    the ledger, which start from holdings the user already has.
+    """
     table_name = 'instruments'
 
-    def find_all(self, limit: int = None, offset: int = 0) -> List[Dict]:
-        """Find all instruments - no limit by default for autocomplete"""
-        sql = f"SELECT * FROM {self.table_name} ORDER BY symbol"
-        return self.db.query(sql, [])
+    def visible(self, clerk_user_id: str, symbols: List[str] = None) -> List[Dict]:
+        """The shared catalogue plus this user's own assets, optionally only the given symbols."""
+        return self.db.query(
+            f"""
+            SELECT * FROM {self.table_name}
+            WHERE (owner_clerk_user_id IS NULL OR owner_clerk_user_id = :user_id)
+              AND (CAST(:symbols AS text) IS NULL OR symbol = ANY(string_to_array(:symbols, ',')))
+            ORDER BY symbol
+            """,
+            [_p('user_id', clerk_user_id), _p('symbols', ','.join(symbols) if symbols is not None else None)],
+        )
+
+    def find_visible(self, symbol: str, clerk_user_id: str) -> Optional[Dict]:
+        """The one ownership check behind every endpoint that takes a symbol."""
+        return self.db.query_one(
+            f"""
+            SELECT * FROM {self.table_name}
+            WHERE symbol = :symbol AND (owner_clerk_user_id IS NULL OR owner_clerk_user_id = :user_id)
+            """,
+            [_p('symbol', symbol), _p('user_id', clerk_user_id)],
+        )
 
     def find_by_symbol(self, symbol: str) -> Optional[Dict]:
-        """Find instrument by symbol"""
-        sql = f"SELECT * FROM {self.table_name} WHERE symbol = :symbol"
-        params = [{'name': 'symbol', 'value': {'stringValue': symbol}}]
-        return self.db.query_one(sql, params)
-    
-    def create_instrument(self, instrument: InstrumentCreate) -> str:
-        """Create a new instrument with validation"""
-        # Validate using Pydantic
-        validated = instrument.model_dump()
-        
-        # Convert allocations to JSON strings for storage
-        data = {
-            'symbol': validated['symbol'],
-            'name': validated['name'],
-            'instrument_type': validated['instrument_type'],
-            'allocation_regions': validated['allocation_regions'],
-            'allocation_sectors': validated['allocation_sectors'],
-            'allocation_asset_class': validated['allocation_asset_class']
-        }
-        
-        return self.db.insert(self.table_name, data, returning='symbol')
+        """Find instrument by symbol, whoever owns it (see the class note)"""
+        return self.db.query_one(f"SELECT * FROM {self.table_name} WHERE symbol = :symbol", [_p('symbol', symbol)])
 
-    def update_classification(self, instrument: InstrumentCreate) -> int:
-        """Update name, type and allocations for an existing instrument.
-
-        Never touches current_price: backend/pricer is its only writer
-        (see backend/test_price_writers.py).
-        """
-        validated = instrument.model_dump()
-        data = {
-            'name': validated['name'],
-            'instrument_type': validated['instrument_type'],
-            'allocation_regions': validated['allocation_regions'],
-            'allocation_sectors': validated['allocation_sectors'],
-            'allocation_asset_class': validated['allocation_asset_class']
-        }
-        return self.db.update(
-            self.table_name, data, 'symbol = :symbol', {'symbol': validated['symbol']}
+    def search(self, query: str, clerk_user_id: str, limit: int = 20) -> List[Dict]:
+        """Catalogue rows this user can see whose symbol, ISIN or name contains every word"""
+        words = [w for w in query.lower().split() if w][:6]
+        if not words:
+            return []
+        where = ' AND '.join(f"lower(symbol || ' ' || COALESCE(isin, '') || ' ' || name) LIKE :w{i}" for i in range(len(words)))
+        return self.db.query(
+            f"""
+            SELECT * FROM {self.table_name}
+            WHERE (owner_clerk_user_id IS NULL OR owner_clerk_user_id = :user_id) AND {where}
+            ORDER BY (owner_clerk_user_id IS NULL), length(symbol), symbol LIMIT {int(limit)}
+            """,
+            [_p('user_id', clerk_user_id)] + [_p(f'w{i}', f"%{_like(w)}%") for i, w in enumerate(words)],
         )
 
-    def update_price(self, symbol: str, price: float) -> int:
-        """Update just the current_price for an instrument.
+    def add_listing(self, *, symbol: str, name: str, instrument_type: str, currency: str, classified_by: str,
+                    asset_class: Dict, regions: Dict, sectors: Dict, category: str = None, isin: str = None,
+                    yahoo_ticker: str = None, amfi_scheme_code: str = None) -> bool:
+        """Add a company or fund to the shared catalogue, without a price (backend/pricer sets it).
 
-        Instruments are keyed by `symbol` (not a uuid `id`), so the generic
-        BaseModel.update() (which assumes an `id::uuid` column) doesn't apply here.
+        Returns False when the symbol is already there, which changes nothing.
         """
-        return self.db.update(
-            'instruments', {'current_price': price}, 'symbol = :symbol', {'symbol': symbol}
+        row = self.db.query_one(
+            f"""
+            INSERT INTO {self.table_name} (symbol, name, instrument_type, currency, classified_by, category, isin,
+                                           yahoo_ticker, amfi_scheme_code, allocation_asset_class, allocation_regions,
+                                           allocation_sectors, price_status)
+            VALUES (:symbol, :name, :type, :currency, :classified_by, :category, :isin, :yahoo, :amfi,
+                    :asset_class::jsonb, :regions::jsonb, :sectors::jsonb, 'missing')
+            ON CONFLICT (symbol) DO NOTHING RETURNING symbol
+            """,
+            [_p('symbol', symbol), _p('name', name[:255]), _p('type', instrument_type), _p('currency', currency),
+             _p('classified_by', classified_by), _p('category', category[:160] if category else None), _p('isin', isin),
+             _p('yahoo', yahoo_ticker), _p('amfi', amfi_scheme_code), _p('asset_class', asset_class),
+             _p('regions', regions), _p('sectors', sectors)],
+        )
+        return row is not None
+
+    # --- People's own assets -------------------------------------------------
+
+    def create_own(self, clerk_user_id: str, *, symbol: str, name: str, category: str, instrument_type: str,
+                   asset_class: Dict, regions: Dict, sectors: Dict) -> str:
+        """Add an asset only its owner can see. It has no value until set_own_value()."""
+        return self.db.query_one(
+            f"""
+            INSERT INTO {self.table_name} (symbol, name, instrument_type, category, classified_by, owner_clerk_user_id,
+                                           allocation_asset_class, allocation_regions, allocation_sectors, price_status)
+            VALUES (:symbol, :name, :type, :category, 'owner', :user_id,
+                    :asset_class::jsonb, :regions::jsonb, :sectors::jsonb, 'missing')
+            RETURNING symbol
+            """,
+            [_p('symbol', symbol), _p('name', name), _p('type', instrument_type), _p('category', category),
+             _p('user_id', clerk_user_id), _p('asset_class', asset_class), _p('regions', regions), _p('sectors', sectors)],
+        )['symbol']
+
+    def rename_own(self, clerk_user_id: str, symbol: str, name: str) -> bool:
+        return bool(self.db.query_one(
+            f"UPDATE {self.table_name} SET name = :name, updated_at = NOW() "
+            "WHERE symbol = :symbol AND owner_clerk_user_id = :user_id RETURNING symbol",
+            [_p('name', name), _p('symbol', symbol), _p('user_id', clerk_user_id)],
+        ))
+
+    def set_own_value(self, clerk_user_id: str, symbol: str, value: float, valued_on: date) -> bool:
+        """Record what the owner says one unit is worth on a date.
+
+        The only price written outside backend/pricer, and only on a row this
+        user owns: both statements name the owner, so a shared listing can't be
+        changed through here. An older valuation joins the history without
+        replacing a newer one.
+        """
+        owned = self.db.query_one(
+            f"""
+            INSERT INTO price_bars_daily (symbol, trade_date, close, source)
+            SELECT symbol, :valued_on::date, :value::numeric, 'owner' FROM {self.table_name}
+            WHERE symbol = :symbol AND owner_clerk_user_id = :user_id
+            ON CONFLICT (symbol, trade_date) DO UPDATE SET close = EXCLUDED.close, ingested_at = NOW()
+            RETURNING symbol
+            """,
+            [_p('symbol', symbol), _p('user_id', clerk_user_id), _p('value', value), _p('valued_on', valued_on)],
+        )
+        if not owned:
+            return False
+        self.db.execute(
+            f"""
+            UPDATE {self.table_name} i
+            SET current_price = v.close, prev_close = NULL, price_source = 'owner', price_status = 'ok',
+                price_as_of = (v.trade_date::timestamp AT TIME ZONE 'Asia/Kolkata'), updated_at = NOW()
+            FROM (SELECT trade_date, close FROM price_bars_daily WHERE symbol = :symbol
+                  ORDER BY trade_date DESC LIMIT 1) v
+            WHERE i.symbol = :symbol AND i.owner_clerk_user_id = :user_id
+            """,
+            [_p('symbol', symbol), _p('user_id', clerk_user_id)],
+        )
+        return True
+
+    def delete_own(self, clerk_user_id: str, symbol: str) -> bool:
+        """Remove an own asset nobody holds or has recorded transactions for."""
+        return bool(self.db.query_one(
+            f"""
+            DELETE FROM {self.table_name} i
+            WHERE i.symbol = :symbol AND i.owner_clerk_user_id = :user_id
+              AND NOT EXISTS (SELECT 1 FROM positions p WHERE p.symbol = i.symbol)
+              AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.symbol = i.symbol)
+            RETURNING i.symbol
+            """,
+            [_p('symbol', symbol), _p('user_id', clerk_user_id)],
+        ))
+
+    # --- The Tagger ------------------------------------------------------------
+
+    def classify(self, symbol: str, *, asset_class: Dict, regions: Dict, sectors: Dict) -> bool:
+        """Save the Tagger's allocations for an instrument that is waiting for them.
+
+        Only a pending row changes, and never its name, type or price: those
+        come from the exchange, AMFI or the owner.
+        """
+        return bool(self.db.query_one(
+            f"""
+            UPDATE {self.table_name}
+            SET allocation_asset_class = :asset_class::jsonb, allocation_regions = :regions::jsonb,
+                allocation_sectors = :sectors::jsonb, classified_by = 'ai', updated_at = NOW()
+            WHERE symbol = :symbol AND classified_by = 'pending' RETURNING symbol
+            """,
+            [_p('asset_class', asset_class), _p('regions', regions), _p('sectors', sectors), _p('symbol', symbol)],
+        ))
+
+
+def _like(text: str) -> str:
+    """Escape LIKE's wildcards, so a typed % or _ matches itself"""
+    return re.sub(r'([\\%_])', r'\\\1', text)
+
+
+class FundSchemes:
+    """Every mutual fund scheme in AMFI's daily file (refreshed by backend/pricer), for search."""
+
+    CURRENT = "nav_date >= CURRENT_DATE - 45"  # merged and matured schemes drop out of search
+
+    def __init__(self, db_client: DataAPIClient):
+        self.db = db_client
+
+    def find(self, scheme_code: str) -> Optional[Dict]:
+        return self.db.query_one("SELECT * FROM fund_schemes WHERE scheme_code = :code", [_p('code', scheme_code)])
+
+    def by_isins(self, isins: List[str]) -> Dict[str, Dict]:
+        if not isins:
+            return {}
+        rows = self.db.query(
+            """
+            SELECT * FROM fund_schemes
+            WHERE isin_growth = ANY(string_to_array(:isins, ',')) OR isin_reinvest = ANY(string_to_array(:isins, ','))
+            """,
+            [_p('isins', ','.join(isins))],
+        )
+        return {isin: row for row in rows for isin in (row.get('isin_growth'), row.get('isin_reinvest')) if isin in isins}
+
+    def search(self, query: str, limit: int = 20) -> List[Dict]:
+        """Current schemes whose name contains every word. Direct and Growth options come first."""
+        text = query.strip().lower()
+        if re.fullmatch(r'inf[a-z0-9]{9}', text):
+            return list(self.by_isins([text.upper()]).values())
+        # Scheme names spell it both "small cap" and "smallcap"
+        words = re.sub(r'\b(small|mid|large|flexi|multi|micro) ?cap\b', r'\1+cap', text).split()[:6]
+        if not words or len(max(words, key=len)) < 2:
+            return []
+        where = ' AND '.join(f"lower(name) LIKE :w{i}" for i in range(len(words)))
+        return self.db.query(
+            f"""
+            SELECT * FROM fund_schemes
+            WHERE {self.CURRENT} AND {where}
+            ORDER BY (lower(name) LIKE :starts) DESC, (name ILIKE '%growth%') DESC, (name ILIKE '%direct%') DESC,
+                     length(name), name
+            LIMIT {int(limit)}
+            """,
+            [_p(f'w{i}', f"%{_like(w).replace('+cap', '%cap')}%") for i, w in enumerate(words)] + [_p('starts', f"{_like(text)}%")],
         )
 
-    def find_by_type(self, instrument_type: str) -> List[Dict]:
-        """Find all instruments of a specific type"""
-        sql = f"SELECT * FROM {self.table_name} WHERE instrument_type = :type ORDER BY symbol"
-        params = [{'name': 'type', 'value': {'stringValue': instrument_type}}]
-        return self.db.query(sql, params)
-    
-    def search(self, query: str) -> List[Dict]:
-        """Search instruments by symbol or name"""
-        sql = f"""
-            SELECT * FROM {self.table_name} 
-            WHERE LOWER(symbol) LIKE LOWER(:query) 
-               OR LOWER(name) LIKE LOWER(:query)
-            ORDER BY symbol
-            LIMIT 20
-        """
-        params = [{'name': 'query', 'value': {'stringValue': f'%{query}%'}}]
-        return self.db.query(sql, params)
+    def replace_current(self, rows: List[Dict], batch: int = 1500) -> int:
+        """Upsert the day's schemes, many per Data API call."""
+        for start in range(0, len(rows), batch):
+            self.db.execute(
+                """
+                INSERT INTO fund_schemes (scheme_code, name, fund_house, category, isin_growth, isin_reinvest, nav, nav_date)
+                SELECT scheme_code, left(name, 300), left(fund_house, 120), left(category, 160), isin_growth, isin_reinvest,
+                       nav, nav_date
+                FROM jsonb_to_recordset(:rows::jsonb) AS r(scheme_code text, name text, fund_house text, category text,
+                                                           isin_growth text, isin_reinvest text, nav numeric, nav_date date)
+                ON CONFLICT (scheme_code) DO UPDATE SET
+                    name = EXCLUDED.name, fund_house = EXCLUDED.fund_house, category = EXCLUDED.category,
+                    isin_growth = EXCLUDED.isin_growth, isin_reinvest = EXCLUDED.isin_reinvest,
+                    nav = EXCLUDED.nav, nav_date = EXCLUDED.nav_date, updated_at = NOW()
+                """,
+                [_p('rows', rows[start:start + batch])],
+            )
+        return len(rows)
+
+
+class Watchlist:
+    """Symbols a user follows without holding them."""
+
+    LIMIT = 50
+
+    def __init__(self, db_client: DataAPIClient):
+        self.db = db_client
+
+    def list(self, clerk_user_id: str) -> List[Dict]:
+        return self.db.query(
+            """
+            SELECT i.*, w.added_at::text AS watched_since
+            FROM watchlist w JOIN instruments i ON i.symbol = w.symbol
+            WHERE w.clerk_user_id = :user_id ORDER BY w.added_at DESC
+            """,
+            [_p('user_id', clerk_user_id)],
+        )
+
+    def has(self, clerk_user_id: str, symbol: str) -> bool:
+        return self.db.query_one(
+            "SELECT 1 AS found FROM watchlist WHERE clerk_user_id = :user_id AND symbol = :symbol",
+            [_p('user_id', clerk_user_id), _p('symbol', symbol)],
+        ) is not None
+
+    def add(self, clerk_user_id: str, symbol: str) -> None:
+        self.db.execute(
+            "INSERT INTO watchlist (clerk_user_id, symbol) VALUES (:user_id, :symbol) ON CONFLICT DO NOTHING",
+            [_p('user_id', clerk_user_id), _p('symbol', symbol)],
+        )
+
+    def remove(self, clerk_user_id: str, symbol: str) -> int:
+        return self.db.delete('watchlist', "clerk_user_id = :user_id AND symbol = :symbol",
+                              {'user_id': clerk_user_id, 'symbol': symbol})
 
 
 class Accounts(BaseModel):
@@ -231,6 +428,18 @@ class Positions(BaseModel):
         """
         params = [{'name': 'account_id', 'value': {'stringValue': account_id}}]
         return self.db.query(sql, params)
+
+    def for_symbol(self, clerk_user_id: str, symbol: str) -> List[Dict]:
+        """Where a user holds one instrument"""
+        return self.db.query(
+            """
+            SELECT p.id::text AS position_id, p.account_id::text AS account_id, a.account_name,
+                   p.quantity::float AS quantity, p.avg_cost::float AS avg_cost, p.cost_basis::float AS cost_basis
+            FROM positions p JOIN accounts a ON a.id = p.account_id
+            WHERE a.clerk_user_id = :user_id AND p.symbol = :symbol ORDER BY a.account_name
+            """,
+            [_p('user_id', clerk_user_id), _p('symbol', symbol)],
+        )
 
     def count_by_user(self, clerk_user_id: str) -> int:
         """Number of positions across all of a user's accounts"""
@@ -342,6 +551,7 @@ class Transactions(BaseModel):
     COLUMNS = """t.id::text AS id, t.account_id::text AS account_id, t.txn_type, t.trade_date::text AS trade_date,
                  t.symbol, t.quantity::float AS quantity, t.price::float AS price, t.amount::float AS amount,
                  t.fees::float AS fees, t.cash_effect::float AS cash_effect, t.source, t.external_ref, t.note,
+                 t.native_price::float AS native_price, t.fx_rate::float AS fx_rate,
                  t.created_at::text AS created_at, t.updated_at::text AS updated_at"""
 
     def get(self, txn_id: str) -> Optional[Dict]:
@@ -362,8 +572,8 @@ class Transactions(BaseModel):
             params.append({'name': 'symbol', 'value': {'stringValue': symbol}})
         return self.db.query(
             f"""
-            SELECT {self.COLUMNS}, a.account_name
-            FROM transactions t JOIN accounts a ON a.id = t.account_id
+            SELECT {self.COLUMNS}, a.account_name, i.name AS instrument_name, i.currency
+            FROM transactions t JOIN accounts a ON a.id = t.account_id LEFT JOIN instruments i ON i.symbol = t.symbol
             WHERE {' AND '.join(where)}
             ORDER BY t.trade_date DESC, t.created_at DESC
             """,
@@ -379,11 +589,20 @@ class Transactions(BaseModel):
             ],
         )
 
+    def estimated_openings(self, symbol: str) -> List[Dict]:
+        """Opening balances the app valued itself, not yet corrected by the user."""
+        return self.db.query(
+            f"""SELECT {self.COLUMNS} FROM transactions t
+                WHERE t.symbol = :symbol AND t.txn_type = 'opening_balance' AND t.source = 'system'""",
+            [{'name': 'symbol', 'value': {'stringValue': symbol}}],
+        )
+
     INSERT_SQL = """
         INSERT INTO transactions (account_id, txn_type, trade_date, symbol, quantity, price, amount, fees,
-                                  cash_effect, source, external_ref, note)
+                                  cash_effect, source, external_ref, note, native_price, fx_rate)
         VALUES (:account_id::uuid, :txn_type, :trade_date::date, :symbol, :quantity::numeric, :price::numeric,
-                :amount::numeric, :fees::numeric, :cash_effect::numeric, :source, :external_ref, :note)
+                :amount::numeric, :fees::numeric, :cash_effect::numeric, :source, :external_ref, :note,
+                :native_price::numeric, :fx_rate::numeric)
         ON CONFLICT (account_id, source, external_ref) DO NOTHING
     """
 
@@ -410,6 +629,8 @@ class Transactions(BaseModel):
             {'name': 'source', 'value': {'stringValue': row.get('source', 'manual')}},
             {'name': 'external_ref', 'value': text('external_ref')},
             {'name': 'note', 'value': text('note')},
+            {'name': 'native_price', 'value': num('native_price', 6)},
+            {'name': 'fx_rate', 'value': num('fx_rate', 6)},
         ]
 
     def insert_row(self, account_id: str, row: Dict) -> Optional[str]:
@@ -551,11 +772,6 @@ class Jobs(BaseModel):
         data = {'summary_payload': summary_payload}
         return self.db.update(self.table_name, data, "id = :id::uuid", {'id': job_id})
 
-    def update_market(self, job_id: str, market_payload: Dict) -> int:
-        """Save the market backdrop this job may use (Planner's invoke_market_context)"""
-        data = {'market_payload': market_payload}
-        return self.db.update(self.table_name, data, "id = :id::uuid", {'id': job_id})
-    
     def find_by_user(self, clerk_user_id: str, status: str = None, 
                     limit: int = 20) -> List[Dict]:
         """Find jobs for a user"""
@@ -736,6 +952,8 @@ class Database:
         # Initialize all models
         self.users = Users(self.client)
         self.instruments = Instruments(self.client)
+        self.fund_schemes = FundSchemes(self.client)
+        self.watchlist = Watchlist(self.client)
         self.accounts = Accounts(self.client)
         self.positions = Positions(self.client)
         self.jobs = Jobs(self.client)
